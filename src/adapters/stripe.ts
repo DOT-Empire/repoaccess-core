@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-05: grants on payment_intent.succeeded.
 
 import type { NormalizedEvent, PaymentAdapter, RawRequest } from '../types'
 
@@ -40,7 +41,10 @@ function asString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
-/** github_username from a Checkout Session: `metadata.github_username`, else a github custom field. */
+/**
+ * github_username from a Checkout Session or a PaymentIntent: `metadata.github_username`, else a
+ * github custom field.
+ */
 function githubUsername(session: Record<string, unknown>): string | null {
   const metadata = session.metadata as Record<string, unknown> | undefined
   const fromMetadata = asString(metadata?.github_username)
@@ -110,9 +114,35 @@ function paidSession(object: Record<string, unknown>): NormalizedEvent | null {
 }
 
 /**
- * Why a verified Checkout event is acknowledged with nothing to do, or null when it is not one of
- * those. These are recognised events whose correct outcome is "no grant": answering them 400 would
- * make Stripe retry a right decision for days.
+ * The grant a succeeded PaymentIntent makes, for a seller whose own payment form confirms it with no
+ * Checkout Session. A PaymentIntent has no `payment_status`, so it is gated on its own `status`.
+ * Its id is the transaction id a paid Checkout Session for the same payment uses, so both build the
+ * same `stripe-payment_success-<pi>` instance id and a later refund or dispute keys on it. No
+ * redirect alias: the seller's return address carries the PaymentIntent id itself.
+ */
+function paidPaymentIntent(
+  object: Record<string, unknown>,
+): NormalizedEvent | null {
+  if (object.status !== 'succeeded') return null
+  const transactionId = asString(object.id)
+  if (!transactionId) return null
+  const product = productId(object)
+  if (!product) return null
+  const metadata = object.metadata as Record<string, unknown> | undefined
+  return {
+    event_type: 'payment_success',
+    product_id: product,
+    transaction_id: transactionId,
+    buyer_email: asString(metadata?.email) ?? asString(object.receipt_email),
+    github_username: githubUsername(object),
+    is_full_refund: null,
+  }
+}
+
+/**
+ * Why a verified Checkout or PaymentIntent event is acknowledged with nothing to do, or null when it
+ * is not one of those. These are recognised events whose correct outcome is "no grant": answering
+ * them 400 would make Stripe retry a right decision for days.
  */
 function nothingToGrant(event: StripeEvent): string | null {
   const status = event.data?.object?.payment_status
@@ -124,6 +154,14 @@ function nothingToGrant(event: StripeEvent): string | null {
   }
   if (event.type === 'checkout.session.async_payment_failed')
     return 'delayed payment failed'
+  if (event.type === 'payment_intent.succeeded') {
+    const object = event.data?.object
+    if (!object) return null
+    if (object.status !== 'succeeded') return 'payment intent not succeeded'
+    // A Payment Link's PaymentIntent carries no product: its Checkout Session holds the metadata and
+    // makes the grant, so taking the shared instance id here would leave that grant deduped empty.
+    if (!productId(object)) return 'no product_id on the payment intent'
+  }
   return null
 }
 
@@ -149,7 +187,7 @@ export const stripe: PaymentAdapter = {
     toleranceSec: TOLERANCE_SEC,
   },
 
-  // Runs after verification and before parse. It claims only the recognised Checkout events whose
+  // Runs after verification and before parse. It claims only the recognised events whose
   // outcome is "no grant" and acknowledges them 200 without an enqueue; every other body (including
   // malformed JSON and event types this adapter does not know) returns null and falls through to
   // `parse` untouched, which still answers those 400.
@@ -185,6 +223,9 @@ export const stripe: PaymentAdapter = {
       // by that id and the buyer is granted once.
       case 'checkout.session.async_payment_succeeded':
         return paidSession(object)
+
+      case 'payment_intent.succeeded':
+        return paidPaymentIntent(object)
 
       case 'charge.refunded': {
         const transactionId = asString(object.payment_intent)
