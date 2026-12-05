@@ -56,3 +56,4 @@ audit/
 
 # scratch trees the env-typegen parity guard builds and removes
 .envguard/
+.tmp/
