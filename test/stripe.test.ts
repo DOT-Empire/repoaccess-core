@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-05: added the payment_intent.succeeded tests.
 
 import { describe, it, expect, vi } from 'vitest'
 import { createWorker } from '../src/create-worker'
@@ -332,5 +333,104 @@ describe('stripe adapter - parse()', () => {
     expect(session?.transaction_id).toBe('pi_test_123')
     expect(refund?.transaction_id).toBe('pi_test_123')
     expect(session?.transaction_id).toBe(refund?.transaction_id)
+  })
+})
+
+describe('stripe adapter - payment_intent.succeeded (via the route)', () => {
+  // A seller's own payment form confirms a PaymentIntent with no Checkout Session. A PaymentIntent has
+  // no payment_status, so it is gated on its own `status`, and it grants only when the seller named
+  // the product in `metadata.product_id`: a Payment Link's PaymentIntent carries none and leaves the
+  // grant to its Checkout Session.
+  async function deliver(body: string) {
+    const env = mockEnv({ STRIPE_WEBHOOK_SECRET: SECRET })
+    const app = createWorker({ adapters: [stripe], config: mockConfig() })
+    const res = await app.request(
+      '/wh/stripe/whpath',
+      await signedRequest(body),
+      env,
+    )
+    const calls = (env.ACCESS_WORKFLOW.createBatch as ReturnType<typeof vi.fn>)
+      .mock.calls
+    return { res, calls }
+  }
+
+  it('signed, succeeded, with metadata.product_id → 200, one payment_success keyed by the PaymentIntent id', async () => {
+    const { res, calls } = await deliver(fx.paymentIntentSucceeded.raw)
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    const [{ id, params }] = calls[0][0]
+    expect(id).toBe('stripe-payment_success-pi_test_123')
+    expect(params.adapter).toBe('stripe')
+    expect(params.event).toEqual({
+      event_type: 'payment_success',
+      product_id: 'prod_ABC',
+      transaction_id: 'pi_test_123',
+      buyer_email: 'buyer@example.com',
+      github_username: 'octocat',
+      is_full_refund: null,
+    })
+    expect(params.event.redirect_alias_id).toBeUndefined()
+  })
+
+  it('buyer email falls back to receipt_email when metadata.email is absent', async () => {
+    const { res, calls } = await deliver(fx.paymentIntentReceiptEmail.raw)
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0][0][0].id).toBe('stripe-payment_success-pi_receipt_1')
+    expect(calls[0][0][0].params.event).toMatchObject({
+      transaction_id: 'pi_receipt_1',
+      buyer_email: 'receipt@example.com',
+      github_username: 'octocat',
+    })
+  })
+
+  it.each([
+    [
+      'no metadata.product_id (a Payment Link payment)',
+      fx.paymentIntentNoProduct,
+    ],
+    ['an empty metadata.product_id', fx.paymentIntentEmptyProduct],
+    ['no metadata object', fx.paymentIntentNoMetadata],
+    ['status processing', fx.paymentIntentProcessing],
+    ['status requires_payment_method', fx.paymentIntentRequiresPaymentMethod],
+  ])('%s → parse null, 200, nothing enqueued', async (_label, fixture) => {
+    expect(stripe.parse(raw(fixture.raw))).toBeNull()
+    const { res, calls } = await deliver(fixture.raw)
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('a succeeded PaymentIntent with a product but no id → 400, nothing enqueued', async () => {
+    expect(stripe.parse(raw(fx.paymentIntentNoId.raw))).toBeNull()
+    const { res, calls } = await deliver(fx.paymentIntentNoId.raw)
+    expect(res.status).toBe(400)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('builds the same instance id and grant as a paid Checkout Session for the same payment', async () => {
+    const fromIntent = await deliver(fx.paymentIntentSucceeded.raw)
+    const fromSession = await deliver(sessionPaid)
+    const fromSessionWithId = await deliver(fx.sessionPaidWithSession.raw)
+    const intentId = fromIntent.calls[0][0][0].id
+    expect(intentId).toBe('stripe-payment_success-pi_test_123')
+    expect(intentId).toBe(fromSession.calls[0][0][0].id)
+    expect(intentId).toBe(fromSessionWithId.calls[0][0][0].id)
+    expect(fromIntent.calls[0][0][0].params.event).toEqual(
+      fromSession.calls[0][0][0].params.event,
+    )
+  })
+
+  it('a refund and a dispute of the payment key on the same transaction id', async () => {
+    const grant = stripe.parse(raw(fx.paymentIntentSucceeded.raw))
+    expect(grant?.transaction_id).toBe('pi_test_123')
+    expect(stripe.parse(raw(chargeRefundedFull))?.transaction_id).toBe(
+      grant?.transaction_id,
+    )
+    expect(stripe.parse(raw(disputeCreated))?.transaction_id).toBe(
+      grant?.transaction_id,
+    )
+    const refund = await deliver(chargeRefundedFull)
+    expect(refund.res.status).toBe(200)
+    expect(refund.calls[0][0][0].id).toBe('stripe-refund-pi_test_123-full')
   })
 })

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-05: added the payment_intent.succeeded fixtures.
 
 import type { WebhookFixture } from './format'
 
@@ -106,6 +107,59 @@ export const sessionSubscriptionPaid = fixture(
 export const sessionSubscriptionTrial = fixture(
   'checkout.session.completed (no_payment_required) for a subscription with a free trial',
   `{"type":"checkout.session.completed","data":{"object":{${SUBSCRIPTION_SESSION_FIELDS},"payment_status":"no_payment_required"}}}`,
+)
+
+/**
+ * payment_intent.succeeded for a PaymentIntent a seller's own form made, the same payment as
+ * sessionPaid (pi_test_123). The seller writes the product, the buyer's email and the GitHub handle
+ * into the PaymentIntent's metadata. → payment_success, pi_test_123, no redirect alias.
+ */
+export const paymentIntentSucceeded = fixture(
+  'payment_intent.succeeded (succeeded) with product, email and github_username in metadata',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_test_123","object":"payment_intent","status":"succeeded","amount":5000,"currency":"usd","receipt_email":null,"metadata":{"product_id":"prod_ABC","email":"buyer@example.com","github_username":"octocat"}}}}',
+)
+
+/** payment_intent.succeeded with no `metadata.email` - the buyer email falls back to `receipt_email`. */
+export const paymentIntentReceiptEmail = fixture(
+  'payment_intent.succeeded (succeeded), buyer email only in receipt_email',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_receipt_1","object":"payment_intent","status":"succeeded","amount":5000,"currency":"usd","receipt_email":"receipt@example.com","metadata":{"product_id":"prod_ABC","github_username":"octocat"}}}}',
+)
+
+/**
+ * payment_intent.succeeded for a PaymentIntent a Payment Link's Checkout Session made. It carries no
+ * `metadata.product_id`, because the session holds the metadata, so it grants nothing and leaves the
+ * instance id to the session's own grant.
+ */
+export const paymentIntentNoProduct = fixture(
+  'payment_intent.succeeded (succeeded) with no metadata.product_id - a Payment Link payment',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_link_1","object":"payment_intent","status":"succeeded","amount":5000,"currency":"usd","receipt_email":null,"metadata":{}}}}',
+)
+
+export const paymentIntentEmptyProduct = fixture(
+  'payment_intent.succeeded (succeeded) with an empty metadata.product_id',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_empty_1","object":"payment_intent","status":"succeeded","metadata":{"product_id":"","email":"buyer@example.com"}}}}',
+)
+
+export const paymentIntentNoMetadata = fixture(
+  'payment_intent.succeeded (succeeded) with no metadata object at all',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_nometa_1","object":"payment_intent","status":"succeeded"}}}',
+)
+
+/** payment_intent.succeeded whose object is not `status: succeeded` - the status gate rejects it. */
+export const paymentIntentProcessing = fixture(
+  'payment_intent.succeeded carrying status processing - status gate',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_processing_1","object":"payment_intent","status":"processing","metadata":{"product_id":"prod_ABC","email":"buyer@example.com","github_username":"octocat"}}}}',
+)
+
+export const paymentIntentRequiresPaymentMethod = fixture(
+  'payment_intent.succeeded carrying status requires_payment_method - status gate',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_declined_1","object":"payment_intent","status":"requires_payment_method","metadata":{"product_id":"prod_ABC"}}}}',
+)
+
+/** A succeeded PaymentIntent with a product but no id - malformed, nothing to key a grant on. */
+export const paymentIntentNoId = fixture(
+  'payment_intent.succeeded (succeeded) with metadata.product_id but no id',
+  '{"type":"payment_intent.succeeded","data":{"object":{"object":"payment_intent","status":"succeeded","metadata":{"product_id":"prod_ABC"}}}}',
 )
 
 /** charge.refunded, full (amount_refunded === amount) → refund, is_full_refund true, same pi. */
