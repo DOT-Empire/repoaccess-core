@@ -33,7 +33,7 @@ ${fontFace('Shantell Sans', 'ShantellSans-Variable.woff2', '300 800')}
   color-scheme:light;
   --paper:#f7f2eb;--card:#fff;--ink:#1c1510;--ink-soft:rgba(28,21,16,.7);--ink-faint:rgba(28,21,16,.18);
   --orange:#e06528;--orange-edge:#a8430f;--on-orange:#fff;--orange-glow:rgba(168,67,15,.6);
-  --green:#2f9a55;--red:#c8463a;--red-wash:#fbe9e6;--paper-yellow:#fff8d9;--lightning:#ffd43b;--tin:#dcd9d3;
+  --green:#24803f;--red:#c8463a;--red-wash:#fbe9e6;--paper-yellow:#fff8d9;--lightning:#ffd43b;--tin:#dcd9d3;
   --font-head:"Fraunces",Georgia,"Times New Roman",serif;
   --font-body:"Atkinson Hyperlegible Next",system-ui,-apple-system,"Segoe UI",sans-serif;
   --font-mono:"Atkinson Hyperlegible Mono",ui-monospace,Consolas,monospace;
@@ -58,7 +58,7 @@ a:focus-visible,button:focus-visible{outline:3px solid var(--ink);outline-offset
 main{flex:1;width:100%;max-width:1180px;margin:0 auto}
 .main{display:grid;grid-template-columns:minmax(0,470px) minmax(0,1fr);gap:28px;align-items:center;padding:40px 36px 34px;min-height:560px}
 .card{background:var(--card);border:2px solid var(--ink);border-radius:18px;box-shadow:7px 7px 0 var(--ink);padding:30px 30px 28px}
-.eyebrow{font-weight:800;font-size:12.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--orange-edge);margin:0 0 8px}
+.eyebrow{font-weight:800;font-size:13px;letter-spacing:.16em;text-transform:uppercase;color:var(--orange-edge);margin:0 0 8px}
 .eyebrow.ok{color:var(--green)}
 .eyebrow.broke{color:var(--red)}
 .card h1{font-family:var(--font-head);font-weight:560;font-size:34px;line-height:1.08;letter-spacing:-.012em;margin:0 0 14px}
@@ -123,7 +123,7 @@ h1 .handle{font-size:.7em;vertical-align:middle}
   .topbar{padding:12px 16px}
   .tag{display:none}
   .logo{width:104px}
-  .step{font-size:12.5px;padding:2px 10px}
+  .step{font-size:13px;padding:2px 10px}
   .main{grid-template-columns:minmax(0,1fr);padding:16px 16px 26px;gap:14px;min-height:0}
   .stage{padding-top:44px}
   .bubble{font-size:13.5px;max-width:150px;padding:7px 10px;border-radius:14px;box-shadow:3px 3px 0 var(--ink)}
