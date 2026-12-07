@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: serves the IAGREED Plugin claim pages.
 
 import { createWorker } from './create-worker'
 import { createAccessWorkflow } from './workflow/workflow'
 import { stripe } from './adapters/stripe'
 import { sandbox as config } from './config/repoaccess.config'
+import { createIagreedClaimTemplate } from './iagreed/claim-template'
 
 /**
  * Core example worker entry (sandbox/default env) - selected by wrangler's top-level `main`.
@@ -25,4 +27,10 @@ import { sandbox as config } from './config/repoaccess.config'
 export { ClaimGuard } from './claim/claim-guard'
 const adapters = [stripe]
 export class AccessWorkflow extends createAccessWorkflow(config, adapters) {}
-export default createWorker({ adapters, config })
+// The test worker links to the live site's order page, which keeps the test copy's address out of
+// this public repository.
+const claimTemplate = createIagreedClaimTemplate({
+  orderPageUrl: 'https://iagreedplugin.com/confirmation',
+  supportEmail: 'support@iagreedplugin.com',
+})
+export default createWorker({ adapters, config, claimTemplate })
