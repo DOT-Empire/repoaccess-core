@@ -2,6 +2,7 @@
 /** @jsxImportSource hono/jsx */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Added by DOT-Empire on 2026-12-06: the IAGREED Plugin claim pages, passed to createWorker({ claimTemplate }).
+// Modified by DOT-Empire on 2026-12-06: ended and taking-longer copy reflects only what the page knows.
 
 import { raw } from 'hono/html'
 import type { Child } from 'hono/jsx'
@@ -97,8 +98,8 @@ const SCREEN: Record<
   slow: {
     title: 'Taking longer than usual',
     step: CLAIM_STEP,
-    genie: 'Five more minutes.',
-    meatbag: 'You said that an hour ago.',
+    genie: "I've run out of excuses.",
+    meatbag: 'You were using the same one.',
   },
   granted: {
     title: "You're in",
@@ -129,7 +130,7 @@ const SCREEN: Record<
     title: 'Your access has ended',
     genie: (
       <>
-        Refund's done. The rope goes <strong>back up</strong>.
+        Access ended. The rope goes <strong>back up</strong>.
       </>
     ),
     meatbag: 'Can I at least keep the envelope?',
@@ -470,18 +471,18 @@ const ClaimBusy = (props: { token: string }) => (
 const ClaimPending = (props: { pollScript: string; supportEmail: string }) => (
   <>
     <Screen screen="slow" id="bytxn-slow" hidden>
-      <p class="eyebrow">Still going</p>
+      <p class="eyebrow">Still waiting</p>
       <h1>This is taking longer than usual</h1>
       <p class="warn">
-        GitHub is being slow, or something got stuck. Refresh this page once. If
-        it's still here, email <SupportLink email={props.supportEmail} /> with
-        the email you paid with, and we'll add you by hand.
+        This page hasn't confirmed your access. Refresh it once. If it's still
+        here, email <SupportLink email={props.supportEmail} /> from the address
+        you used at checkout so we can check your order and access.
       </p>
       <a class="btn" href="">
         Refresh this page
       </a>
       <p class="hint">
-        Nothing is lost. Your purchase and your claim are both saved.
+        Tell us what you see on this page, too.
       </p>
     </Screen>
     <Screen screen="pending">
@@ -593,8 +594,8 @@ const ClaimEnded = (props: { supportEmail: string }) => (
       Your access has <strong>ended</strong>
     </h1>
     <p>
-      This purchase was refunded, so I've taken back its access to the plugin,
-      and this link closed with it.
+      This purchase no longer gives you access to the plugin, and this claim
+      link is closed.
     </p>
     <p class="hint">
       Think that's a mistake? Email <SupportLink email={props.supportEmail} />{' '}

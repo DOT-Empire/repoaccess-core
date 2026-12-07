@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Added by DOT-Empire on 2026-12-06: the IAGREED Plugin claim pages, through the template and the claim routes.
+// Modified by DOT-Empire on 2026-12-07: guard against unsupported claims about payments and access.
 
 import {
   env as testEnv,
@@ -78,6 +79,12 @@ const scenesIn = (html: string) =>
 const tagWithId = (html: string, id: string) =>
   new RegExp(`<[a-z]+\\b[^>]*\\bid="${id}"[^>]*>`).exec(html)?.[0]
 
+const pageText = (markup: string) =>
+  markup
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&(?:apos|#39|#x27);/gi, "'")
+    .replace(/\s+/g, ' ')
+
 /**
  * Every address the page makes the browser FETCH on its own: subresource attributes, and every
  * `url(...)` or `@import` in its styles. Navigations a buyer chooses - anchors and form actions -
@@ -149,6 +156,31 @@ describe('every claim view renders through the IAGREED template', () => {
     const html = await render(VIEWS.pending)
     expect(html).toContain(`<script>${POLL}</script>`)
     expect(tagWithId(html, 'bytxn-slow')).toContain('style="display:none"')
+  })
+
+  it('ended leaves the payment outcome open in the card and speech bubbles', async () => {
+    const text = pageText(await render(VIEWS.ended))
+    expect(text).not.toMatch(
+      /\b(?:payment|purchase|order) (?:was |is |has been )?(?:refunded|disputed)\b/i,
+    )
+    expect(text).not.toMatch(
+      /\b(?:refund|dispute|chargeback)(?:'s| is| was) (?:done|complete|processed|settled)\b/i,
+    )
+  })
+
+  it('the taking-longer panel links to support without promising a saved claim or an invitation', async () => {
+    const html = await render(VIEWS.pending)
+    const slowPanel =
+      /<div\b[^>]*\bid="bytxn-slow"[^>]*>([\s\S]*?)(?=<div class="main">)/.exec(
+        html,
+      )?.[1] ?? ''
+
+    expect(slowPanel).toContain(`href="mailto:${SUPPORT}"`)
+    const text = pageText(slowPanel)
+    expect(text).not.toMatch(/\bclaim (?:is|are|was|were) (?:both )?saved\b/i)
+    expect(text).not.toMatch(
+      /\b(?:we(?:'ll| will)|support will) (?:manually )?(?:add|invite|grant)\b/i,
+    )
   })
 
   it('the views that carry no script embed none', async () => {
