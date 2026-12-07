@@ -73,6 +73,7 @@ main{flex:1;width:100%;max-width:1180px;margin:0 auto}
 .hint{font-size:14.5px;color:var(--ink-soft)}
 .card .hint{margin-top:8px}
 .card .btn + .hint{margin-top:18px}
+.card .btn + .list{margin-top:24px}
 .card > :last-child{margin-bottom:0}
 .card a{color:var(--ink);text-decoration-thickness:2px;text-underline-offset:3px}
 .btn{display:flex;width:100%;align-items:center;justify-content:center;gap:.4em;margin-top:18px;min-height:62px;padding:12px 22px;border:0;border-radius:14px;background:var(--orange);color:var(--on-orange);font:inherit;font-weight:800;font-size:21px;line-height:1.15;text-align:center;text-decoration:none;cursor:pointer;box-shadow:0 6px 0 var(--orange-edge),0 20px 30px -12px var(--orange-glow);transition:transform .13s,box-shadow .13s}
