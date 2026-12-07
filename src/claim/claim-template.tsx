@@ -2,6 +2,7 @@
 /** @jsxImportSource hono/jsx */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: the granted view names the claimed handle, and an ended view.
 
 import { raw } from 'hono/html'
 import type { Branding } from '../types'
@@ -86,12 +87,17 @@ export type ClaimView =
   | { kind: 'pending'; pollScript: string }
   // Resolve-by-transaction: the access has already been granted directly (grant_mode
   // `username` happy path, which produces no claim) - so one redirect URL serves both grant modes.
-  // No handle/teams/grant detail echoed.
-  | { kind: 'granted' }
+  // `username` is the GitHub handle the grant went to, so the buyer knows which account to sign in as
+  // to accept the invitation. It is the ONLY field of the grant record that reaches the view - never
+  // teams, org or product - and it is absent when the record holds no valid handle.
+  | { kind: 'granted'; username?: string }
   // Resolve-by-transaction (0.2.5): a TERMINAL grant failure was recorded for this transaction (bad
   // handle on a username grant / un-correctable GitHub error / exhausted retries). Neutral copy, no
   // detail echoed - so the buyer gets a definite signal instead of looping on `pending` forever.
   | { kind: 'failed' }
+  // Resolve-by-transaction: the transaction was revoked (a refund, a dispute or ended access) and
+  // nothing else is left for it, so its access has ended. Terminal, no poll and no detail echoed.
+  | { kind: 'ended' }
 
 /**
  * A claim-page template: pure `(brand, view) → HTML`. Injected via `createWorker({ claimTemplate })`.
@@ -344,12 +350,30 @@ const ClaimPending = (props: { brand: Branding; pollScript: string }) => (
   </Layout>
 )
 
-const ClaimGranted = (props: { brand: Branding }) => (
+const ClaimGranted = (props: { brand: Branding; username?: string }) => (
   <Layout brand={props.brand} title="Access granted">
     <h2>Access granted</h2>
     <p>
       Your access is set up. Check your email and your GitHub notifications for
       the invitation, and accept it.
+    </p>
+    {props.username ? (
+      <p>
+        The invitation went to the GitHub account{' '}
+        <strong id="granted-username">{props.username}</strong>. Sign in as that
+        account to accept it.
+      </p>
+    ) : null}
+  </Layout>
+)
+
+const ClaimEnded = (props: { brand: Branding }) => (
+  <Layout brand={props.brand} title="Access ended">
+    <h2>Your access has ended</h2>
+    <p>
+      The purchase behind this link was refunded, disputed or has ended, so the
+      access it gave has been removed. If you think this is a mistake, contact
+      the seller with your order details.
     </p>
   </Layout>
 )
@@ -416,9 +440,11 @@ export const defaultClaimTemplate: ClaimTemplate = ({ brand, view }) => {
     case 'pending':
       return <ClaimPending brand={brand} pollScript={view.pollScript} />
     case 'granted':
-      return <ClaimGranted brand={brand} />
+      return <ClaimGranted brand={brand} username={view.username} />
     case 'failed':
       return <ClaimFailed brand={brand} />
+    case 'ended':
+      return <ClaimEnded brand={brand} />
     case 'invalid':
       return <ClaimInvalid brand={brand} />
   }

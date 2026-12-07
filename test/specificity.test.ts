@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: the granted view with a handle, and the ended view.
 
 import { beforeAll, describe, it, expect } from 'vitest'
 import { themeVars, baseThemeCss } from '../src/themes/theme'
@@ -48,7 +49,9 @@ const VIEWS: ClaimView[] = [
   { kind: 'busy', token: 'tok' },
   { kind: 'pending', pollScript: '' },
   { kind: 'granted' },
+  { kind: 'granted', username: 'octocat' },
   { kind: 'failed' },
+  { kind: 'ended' },
   { kind: 'invalid' },
 ]
 

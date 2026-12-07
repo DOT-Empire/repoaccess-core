@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: ClaimView gains the `ended` variant.
 
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -168,6 +169,7 @@ const PUBLIC_EXPORTS = [
 const CLAIM_VIEW_KINDS: Record<ClaimView['kind'], true> = {
   busy: true,
   confirm: true,
+  ended: true,
   failed: true,
   form: true,
   granted: true,

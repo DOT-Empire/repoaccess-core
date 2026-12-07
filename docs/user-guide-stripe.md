@@ -1,3 +1,5 @@
+<!-- Modified by DOT-Empire on 2026-12-06: the claim link's granted page names the account, and an ended page. -->
+
 # RepoAccess - Stripe setup and test guide (Core)
 
 > _This guide is the **clone-and-deploy** path (you `git clone` this repo and run it as your worker). To
@@ -314,8 +316,11 @@ them straight there: point your Stripe checkout's post-payment redirect at the w
 buyer's transaction to their claim page.
 
 The worker exposes a resolver: `GET /claim/by-txn/stripe/<id>`. Hand it the buyer's transaction and it
-302-redirects to the live claim page (`/claim/<token>`); if access was already granted directly (the
-`username` happy path) it shows a short "you are all set, accept the GitHub invite" page; and while the grant
+302-redirects to the live claim page (`/claim/<token>`); once access is granted (directly on the
+`username` happy path, or by a completed claim) it shows a short "you are all set, accept the GitHub invite"
+page that names the GitHub account the invitation went to, so the buyer knows which account to sign in as.
+Anyone holding the link sees that account name, and nothing else of the purchase. After a refund or dispute
+that `auto_revoke` acted on, it shows that the access has ended instead of polling; and while the grant
 workflow is still finishing it shows a neutral "setting up your access" page that refreshes itself. **Expect
 that page to sit there for up to about a minute** - the grant runs asynchronously after the webhook ack
 returns, and a KV key-miss is edge-cached for ~60s, so even a fully successful grant can read as pending for that
