@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: the granted view's handle and the ended state.
 
 import {
   env as testEnv,
@@ -850,34 +851,117 @@ describe('GET /claim/by-txn/:adapter/:txn', () => {
     expect(res.headers.get('location')).toBe(`/claim/${token}`)
   })
 
-  it('no claim but a grant record present → 200 neutral granted view (username happy path, no detail echoed)', async () => {
+  it('no claim but a grant record present → 200 granted view naming the handle and no other grant field', async () => {
     const env = makeEnv()
     // grant_mode:username happy path writes a grant: record and NO claim_txn:.
     await env.ENTITLEMENTS.put(
       'grant:stub:txn_1',
       JSON.stringify({
         github_username: 'octocat',
-        org: 'testorg',
+        org: 'grant-org-marker',
         teams: ['kit-pro'],
-        product_id: 'prod_x',
-        granted_at: 1,
+        product_id: 'prod_marker',
+        granted_at: '2026-01-02T03:04:05Z',
+        origin: 'webhook',
       }),
       { expirationTtl: 60 },
     )
-    const app = createWorker({ adapters: [stubAdapter], config: makeConfig() })
+    const seen: ClaimView[] = []
+    const app = createWorker({
+      adapters: [stubAdapter],
+      config: makeConfig(),
+      claimTemplate: (ctx) => {
+        seen.push(ctx.view)
+        return defaultClaimTemplate(ctx)
+      },
+    })
 
     const res = await app.request('/claim/by-txn/stub/txn_1', {}, env)
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toContain('text/html')
+    // The handle is the one field of the record the view receives.
+    expect(seen).toEqual([{ kind: 'granted', username: 'octocat' }])
     const html = await res.text()
-    expect(html).toContain('Access granted')
-    // Existence check only - never echo the grant detail.
-    expect(html).not.toContain('octocat')
-    expect(html).not.toContain('kit-pro')
+    expect(html).toContain('id="granted-username">octocat<')
+    for (const field of [
+      'grant-org-marker',
+      'kit-pro',
+      'prod_marker',
+      '2026-01-02T03:04:05Z',
+      'webhook',
+    ])
+      expect(html).not.toContain(field)
     expect(html).not.toContain('/claim/') // no claim token / no redirect
     // Terminal view: NO auto-poll script (the poll loop must self-terminate here).
     expect(html).not.toContain('repoaccess_bytxn')
   })
+
+  // The handle reaches the page only through the same anchored grammar a submitted handle passes, so a
+  // record holding anything else renders the granted view with no handle rather than arbitrary text.
+  const UNUSABLE_RECORDS: { what: string; record: string }[] = [
+    { what: 'not JSON', record: 'not json' },
+    { what: 'a JSON string', record: '"octocat"' },
+    { what: 'JSON null', record: 'null' },
+    { what: 'no handle field', record: JSON.stringify({ teams: ['kit-pro'] }) },
+    {
+      what: 'an empty handle',
+      record: JSON.stringify({ github_username: '' }),
+    },
+    {
+      what: 'a handle that is not a string',
+      record: JSON.stringify({ github_username: ['octocat'] }),
+    },
+    {
+      what: 'markup for a handle',
+      record: JSON.stringify({ github_username: '<b>x</b>' }),
+    },
+    {
+      what: 'a handle with a double hyphen',
+      record: JSON.stringify({ github_username: 'octo--cat' }),
+    },
+    {
+      what: 'a handle past 39 characters',
+      record: JSON.stringify({ github_username: 'a'.repeat(40) }),
+    },
+  ]
+  for (const { what, record } of UNUSABLE_RECORDS)
+    it(`a grant record with ${what} → granted view with no handle`, async () => {
+      const env = makeEnv()
+      await env.ENTITLEMENTS.put('grant:stub:txn_1', record, {
+        expirationTtl: 60,
+      })
+      const seen: ClaimView[] = []
+      const app = createWorker({
+        adapters: [stubAdapter],
+        config: makeConfig(),
+        claimTemplate: (ctx) => {
+          seen.push(ctx.view)
+          return defaultClaimTemplate(ctx)
+        },
+      })
+
+      const res = await app.request('/claim/by-txn/stub/txn_1', {}, env)
+      expect(res.status).toBe(200)
+      expect(seen).toEqual([{ kind: 'granted' }])
+      expect(await res.text()).not.toContain('id="granted-username"')
+    })
+
+  for (const handle of ['a', 'a'.repeat(39), 'Octo-Cat9'])
+    it(`a grant record with the valid handle ${handle} → that handle on the granted view, as stored`, async () => {
+      const env = makeEnv()
+      await env.ENTITLEMENTS.put(
+        'grant:stub:txn_1',
+        JSON.stringify({ github_username: handle, teams: ['kit-pro'] }),
+        { expirationTtl: 60 },
+      )
+      const app = createWorker({
+        adapters: [stubAdapter],
+        config: makeConfig(),
+      })
+
+      const res = await app.request('/claim/by-txn/stub/txn_1', {}, env)
+      expect(await res.text()).toContain(`id="granted-username">${handle}<`)
+    })
 
   it('no claim/grant but a terminal-failure marker present → 200 neutral failed view (no detail, no poll)', async () => {
     const env = makeEnv()
@@ -1140,6 +1224,140 @@ describe('resolveByTxn (engine primitive)', () => {
       token,
     })
   })
+
+  // `ended` is the guard's `revoked` status, read only once KV holds nothing for the transaction: every
+  // KV key outranks it, and every other guard status leaves the resolution where it was.
+  const guardOf = (adapter = 'stub', txn = 'txn_1') =>
+    testEnv.CLAIM_GUARD.get(testEnv.CLAIM_GUARD.idFromName(`${adapter}:${txn}`))
+  const GRANT_COPY = {
+    github_username: 'octocat',
+    org: 'testorg',
+    teams: ['kit-pro'],
+    product_id: 'prod_x',
+    granted_at: new Date().toISOString(),
+  }
+  const GUARD_STATES: Record<string, () => Promise<unknown>> = {
+    idle: async () => undefined,
+    processing: () => guardOf().acquire(),
+    granted: () => guardOf().commitGrant(GRANT_COPY, { mode: 'log_only' }),
+    closed: () => guardOf().finalize(),
+    revoked: () => guardOf().revoke(),
+  }
+  const putKey =
+    (key: string, value = '1') =>
+    async () => {
+      await testEnv.ENTITLEMENTS.put(key, value, { expirationTtl: 60 })
+    }
+  const BY_TXN_CASES: {
+    what: string
+    guard: keyof typeof GUARD_STATES
+    kv: () => Promise<unknown>
+    state: string
+  }[] = [
+    {
+      what: 'nothing in KV',
+      guard: 'revoked',
+      kv: async () => 0,
+      state: 'ended',
+    },
+    {
+      what: 'a grant record',
+      guard: 'revoked',
+      kv: putKey('grant:stub:txn_1', JSON.stringify(GRANT_COPY)),
+      state: 'granted',
+    },
+    {
+      what: 'a completing marker',
+      guard: 'revoked',
+      kv: putKey('claim_submitted:stub:txn_1'),
+      state: 'pending',
+    },
+    {
+      what: 'a pending claim',
+      guard: 'revoked',
+      kv: () => seedClaim(makeEnv()),
+      state: 'claim',
+    },
+    {
+      what: 'a failure marker',
+      guard: 'revoked',
+      kv: putKey('fail:stub:txn_1', 'github_error'),
+      state: 'failed',
+    },
+    {
+      what: 'nothing in KV',
+      guard: 'idle',
+      kv: async () => 0,
+      state: 'pending',
+    },
+    {
+      what: 'nothing in KV',
+      guard: 'processing',
+      kv: async () => 0,
+      state: 'pending',
+    },
+    {
+      what: 'nothing in KV',
+      guard: 'granted',
+      kv: async () => 0,
+      state: 'pending',
+    },
+    {
+      what: 'nothing in KV',
+      guard: 'closed',
+      kv: async () => 0,
+      state: 'pending',
+    },
+  ]
+  for (const { what, guard, kv, state } of BY_TXN_CASES)
+    it(`guard ${guard} with ${what} → { state: "${state}" }`, async () => {
+      await GUARD_STATES[guard]()
+      await kv()
+      const r = await resolveByTxn(makeEnv(), 'stub', 'txn_1')
+      expect(r.state).toBe(state)
+      if (state !== 'claim') expect(r).toEqual({ state })
+    })
+
+  it('an alias resolves to a revoked transaction → { state: "ended" }', async () => {
+    await guardOf().revoke()
+    await testEnv.ENTITLEMENTS.put('session_txn:stub:cs_1', 'txn_1', {
+      expirationTtl: 60,
+    })
+    expect(await resolveByTxn(makeEnv(), 'stub', 'cs_1')).toEqual({
+      state: 'ended',
+    })
+  })
+
+  it('a revoked guard of another transaction or another adapter leaves this one pending', async () => {
+    await guardOf('stub', 'txn_2').revoke()
+    await guardOf('other', 'txn_1').revoke()
+    expect(await resolveByTxn(makeEnv(), 'stub', 'txn_1')).toEqual({
+      state: 'pending',
+    })
+  })
+
+  it('resolving a transaction the guard has never seen writes nothing to it', async () => {
+    await resolveByTxn(makeEnv(), 'stub', 'txn_unseen')
+    const stored = await runInDurableObject(
+      guardOf('stub', 'txn_unseen'),
+      async (_i, state) => (await state.storage.list()).size,
+    )
+    expect(stored).toBe(0)
+  })
+
+  it('a granted record resolves to existence only, with no handle for a composing caller', async () => {
+    await testEnv.ENTITLEMENTS.put(
+      'grant:stub:txn_1',
+      JSON.stringify(GRANT_COPY),
+      { expirationTtl: 60 },
+    )
+    expect(await resolveByTxn(makeEnv(), 'stub', 'txn_1')).toEqual({
+      state: 'granted',
+    })
+    expect(Object.keys(await resolveByTxn(makeEnv(), 'stub', 'txn_1'))).toEqual(
+      ['state'],
+    )
+  })
 })
 
 // The extracted claim-completion engine that the HTTP `POST /claim/:token` route AND Pro's
@@ -1302,5 +1520,40 @@ describe('the pages that send a buyer looking for the invitation name both chann
     expect(html).toContain(
       'Check your email and your GitHub notifications for the invitation, and accept it.',
     )
+  })
+})
+
+describe("core's default template renders the ended view and the granted handle", () => {
+  const brand: Branding = {
+    name: 'Fixture Seller',
+    logoUrl: '',
+    faviconUrl: '',
+  }
+  const render = async (view: ClaimView) =>
+    (await defaultClaimTemplate({ brand, view })).toString()
+
+  it('ended renders a whole document with no script, so nothing polls', async () => {
+    const html = await render({ kind: 'ended' })
+    expect(html.slice(0, 15).toLowerCase()).toBe('<!doctype html>')
+    expect(html).toContain('</html>')
+    expect(html).not.toContain('<script')
+    expect(html).not.toContain('id="granted-username"')
+  })
+
+  it('granted with a handle shows it under its id', async () => {
+    const html = await render({ kind: 'granted', username: 'octocat' })
+    expect(html).toContain('id="granted-username">octocat<')
+  })
+
+  it('granted with no handle shows no handle element', async () => {
+    expect(await render({ kind: 'granted' })).not.toContain(
+      'id="granted-username"',
+    )
+  })
+
+  it('granted escapes a handle a downstream passes unvalidated', async () => {
+    const html = await render({ kind: 'granted', username: '<b>x</b>' })
+    expect(html).toContain('id="granted-username">&lt;b&gt;x&lt;/b&gt;<')
+    expect(html).not.toContain('<b>x</b>')
   })
 })

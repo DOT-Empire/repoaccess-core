@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-05: added the payment_intent.succeeded fixtures.
+// Modified by DOT-Empire on 2026-12-06: added a claim purchase's payment_intent.succeeded fixture.
 
 import type { WebhookFixture } from './format'
 
@@ -123,6 +124,16 @@ export const paymentIntentSucceeded = fixture(
 export const paymentIntentReceiptEmail = fixture(
   'payment_intent.succeeded (succeeded), buyer email only in receipt_email',
   '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_receipt_1","object":"payment_intent","status":"succeeded","amount":5000,"currency":"usd","receipt_email":"receipt@example.com","metadata":{"product_id":"prod_ABC","github_username":"octocat"}}}}',
+)
+
+/**
+ * payment_intent.succeeded for the same payment as sessionPaid (pi_test_123), with the product and the
+ * buyer's email but no GitHub handle, so the grant falls back to a claim the buyer completes. Its
+ * refund and dispute are chargeRefundedFull and disputeCreated.
+ */
+export const paymentIntentNoHandle = fixture(
+  'payment_intent.succeeded (succeeded) with product and email but no github_username - a claim purchase',
+  '{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_test_123","object":"payment_intent","status":"succeeded","amount":5000,"currency":"usd","receipt_email":null,"metadata":{"product_id":"prod_ABC","email":"buyer@example.com"}}}}',
 )
 
 /**
