@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: the by-txn page's env carries the claim guard it now reads.
 
 // Baseline HTML hardening - the safe-by-default property of the app `createWorker` returns: every
 // text/html response carries `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`, whether
 // the route is core's own (claim / delivery) or one a downstream mounts on the same app. A security
 // header with no test is a security header that quietly disappears.
 
+import { env as testEnv } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import { createWorker } from '../src/create-worker'
 import { hardenHtmlHeaders } from '../src/security/harden-html'
@@ -33,10 +35,14 @@ describe('baseline HTML hardening (createWorker middleware)', () => {
 
   it('stamps nosniff + DENY on the by-txn delivery page', async () => {
     const app = makeApp()
+    // The page reads the transaction's claim guard once KV holds nothing, so it needs the real binding.
     const res = await app.request(
       'https://worker.test/claim/by-txn/stub/txn_123',
       { headers: { accept: 'text/html' } },
-      mockEnv({ ENTITLEMENTS: { get: async () => null } }),
+      mockEnv({
+        ENTITLEMENTS: { get: async () => null },
+        CLAIM_GUARD: testEnv.CLAIM_GUARD,
+      }),
     )
     expect(res.headers.get('content-type')).toContain('text/html')
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff')

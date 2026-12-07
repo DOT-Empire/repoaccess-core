@@ -2,6 +2,8 @@
 /** @jsxImportSource hono/jsx */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-06: the claim link names the claimed handle on `granted`, and a
+// revoked transaction resolves to `ended`.
 
 import type { Context } from 'hono'
 import type {
@@ -542,11 +544,11 @@ export function makeClaimPost(
 }
 
 /**
- * The four grant-aware states a transaction can resolve to. `token` is set ONLY in the `claim` state
- * (the single-use `/claim/:token` credential); the `granted`/`failed`/`pending` states carry no token
- * and never echo grant/failure detail - existence is all the caller learns.
+ * The five grant-aware states a transaction can resolve to. `token` is set ONLY in the `claim` state
+ * (the single-use `/claim/:token` credential); the `granted`/`failed`/`ended`/`pending` states carry
+ * no token and never echo grant/failure detail - existence is all the caller learns.
  */
-export type ByTxnState = 'granted' | 'claim' | 'pending' | 'failed'
+export type ByTxnState = 'granted' | 'claim' | 'pending' | 'failed' | 'ended'
 
 export interface ByTxnResolution {
   state: ByTxnState
@@ -565,21 +567,61 @@ export interface ByTxnResolution {
  * `session_txn:{adapter}:{id}` before the lookups; a direct transaction_id (no alias entry) resolves
  * unchanged. Read-only: KV existence checks only, no grant, no workflow enqueue, no side effects.
  *
- * Resolution order is grant -> completing -> claim -> fail -> pending. `grant` wins first so a
+ * Resolution order is grant -> completing -> claim -> fail -> ended -> pending. `grant` wins first so a
  * just-completed claim (grant written, claim consumed) resolves to `granted` even before the completing
  * marker TTL-expires. The `completing` marker (written by `completeClaim` on a fresh submit) is checked
  * BEFORE the claim key so a buyer who just submitted a handle sees the polling `pending` view instead of
  * being bounced back to the still-present claim form mid-grant (the claim-completion -> delivery bounce
  * this fixes) - the workflow clears the marker on any terminal/fallback outcome, so a doomed submit
- * still surfaces `claim` (retry-with-last_error) or `failed` rather than sticking on polling. The
- * `granted`/`failed` branches check ONLY existence - they never read/parse the record, so no handle,
- * teams, org, or failure detail leaks through the txn-as-bearer-credential.
+ * still surfaces `claim` (retry-with-last_error) or `failed` rather than sticking on polling. `ended`
+ * is read from the transaction's claim guard, only once KV holds nothing for it: a refund, dispute or
+ * ended access that revoked it deletes the claim and the grant record, and without this a refunded
+ * link polled `pending` until its poll budget ran out. The `granted`/`failed`/`ended` states this
+ * function returns carry existence only, so no handle, teams, org, or failure detail leaks through the
+ * txn-as-bearer-credential to a caller composing it.
  */
 export async function resolveByTxn(
   env: CloudflareBindings,
   adapter: string,
   txn: string,
 ): Promise<ByTxnResolution> {
+  const { state, token } = await landByTxn(env, adapter, txn)
+  return token === undefined ? { state } : { state, token }
+}
+
+/**
+ * The by-txn resolution plus what the claim link's own page shows: on `granted`, the GitHub handle the
+ * grant went to. Kept off `ByTxnResolution`, so a caller composing `resolveByTxn` still learns
+ * existence only.
+ */
+interface ByTxnLanding extends ByTxnResolution {
+  username?: string
+}
+
+/**
+ * The handle of a stored grant record, and nothing else from it. Absent unless the record parses and
+ * its `github_username` passes the same anchored grammar a submitted handle does, so a malformed or
+ * foreign record never puts arbitrary text on the page.
+ */
+function grantedHandle(record: string): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(record)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const handle = (parsed as { github_username?: unknown }).github_username
+  return typeof handle === 'string' && isValidGithubUsername(handle)
+    ? handle
+    : undefined
+}
+
+async function landByTxn(
+  env: CloudflareBindings,
+  adapter: string,
+  txn: string,
+): Promise<ByTxnLanding> {
   const mapped = await env.ENTITLEMENTS.get(sessionTxnKey(adapter, txn))
   const realTxn = mapped ?? txn
 
@@ -587,7 +629,12 @@ export async function resolveByTxn(
   //     Checked first so a just-completed claim resolves to `granted` in the brief window where both a
   //     grant record and the completing marker are still present.
   const granted = await env.ENTITLEMENTS.get(grantKey(adapter, realTxn))
-  if (granted !== null) return { state: 'granted' }
+  if (granted !== null) {
+    const username = grantedHandle(granted)
+    return username === undefined
+      ? { state: 'granted' }
+      : { state: 'granted', username }
+  }
 
   // (b) A "claim completing" marker exists → a handle was just submitted and the grant is in flight.
   //     Show the polling `pending` view rather than 302-ing back to the still-present claim form. The
@@ -606,7 +653,13 @@ export async function resolveByTxn(
   const failed = await env.ENTITLEMENTS.get(failKey(adapter, realTxn))
   if (failed !== null) return { state: 'failed' }
 
-  // (e) No key (yet) present → eventual-consistency pending.
+  // (e) No key present, and the guard records the transaction as revoked → its access has ended. The
+  //     guard is strongly consistent and only reads here, so a transaction it has never seen stays
+  //     unwritten.
+  const guard = await claimGuard(env, adapter, realTxn).status()
+  if (guard === 'revoked') return { state: 'ended' }
+
+  // (f) No key (yet) present → eventual-consistency pending.
   return { state: 'pending' }
 }
 
@@ -614,10 +667,10 @@ export async function resolveByTxn(
  * Build the resolve-by-transaction handler (claim-link delivery) bound to a claim
  * template.
  *
- *   GET /claim/by-txn/:adapter/:txn → four grant-aware landing states, so ONE redirect URL serves
- *     BOTH grant modes and reflects a terminal failure (resolution order grant -> completing -> claim
- *     -> fail -> pending, see resolveByTxn):
- *       a. `grant:{adapter}:{txn}` present → a neutral `granted` view (200) - access was granted
+ *   GET /claim/by-txn/:adapter/:txn → five grant-aware landing states, so ONE redirect URL serves
+ *     BOTH grant modes and reflects a terminal failure or a revocation (resolution order grant ->
+ *     completing -> claim -> fail -> ended -> pending, see resolveByTxn):
+ *       a. `grant:{adapter}:{txn}` present → the `granted` view (200) - access was granted
  *          directly (grant_mode `username` happy path) or a claim was just completed.
  *       b. else `claim_submitted:{adapter}:{txn}` present → the `pending` view (200): a handle was just
  *          submitted and the grant is in flight, so poll rather than bounce back to the claim form.
@@ -625,17 +678,21 @@ export async function resolveByTxn(
  *          (grant_mode `claim`, OR a username typo-fallback that produced a claim).
  *       d. else `fail:{adapter}:{txn}` present → a neutral `failed` view (200) - the grant failed
  *          terminally (the workflow wrote the marker), so the buyer gets a definite signal.
- *       e. else → a neutral `pending` view (200) that auto-polls across the KV consistency window.
+ *       e. else the transaction's claim guard reads `revoked` → a neutral `ended` view (200): a refund,
+ *          dispute or ended access withdrew it, so the page stops polling and says so.
+ *       f. else → a neutral `pending` view (200) that auto-polls across the KV consistency window.
  *
  * This is the re-queryable delivery channel: it survives a dropped or closed post-checkout redirect
  * (the deployer can resolve the same txn again). The grant workflow runs async AFTER the webhook ack
- * returns, so no key may exist yet at the instant of the redirect - the (d) case renders a neutral
+ * returns, so no key may exist yet at the instant of the redirect - the (f) case renders a neutral
  * "preparing" page rather than 404, leaking no distinction between not-yet-written and never-existed and
  * exposing no token; its client poll (POLL_JS) reloads every ~4s (capped ~25x) so a successful grant
- * surfaces without a manual refresh once KV's ~60s key-miss cache expires. Read-only: KV existence
- * checks + a redirect, no grant, no workflow enqueue, no side effects. The `granted` and `failed`
- * branches check ONLY for the record's existence - they never parse or echo the grant detail (handle /
- * teams / org) or the failure detail, so no purchase data is exposed by the txn-as-bearer-credential.
+ * surfaces without a manual refresh once KV's ~60s key-miss cache expires. Read-only: KV reads, a
+ * claim-guard status read and a redirect, no grant, no workflow enqueue, no side effects. The `granted`
+ * view carries the grant record's GitHub handle, so the buyer knows which account to sign in as, and
+ * nothing else from it: no teams, org or product reach the page. Anyone holding the link sees that
+ * handle, which is the link's own buyer's. The `failed` and `ended` branches check existence only and
+ * never echo failure or refund detail.
  *
  * The `:txn` segment is alias-resolved first (see `sessionTxnKey`): a merchant redirect that carries
  * an id differing from the transaction_id (Stripe `cs_...` session id vs the `pi_...` claim key) is
@@ -658,20 +715,33 @@ export function makeClaimByTxn(
     const txn = c.req.param('txn')
     const brand = branding(config)
 
-    // Single source of truth for by-txn resolution (also composed by Pro's RPC service):
-    // alias-resolves the redirect id, then checks claim -> grant -> fail -> pending. Map each state to
-    // its landing response.
-    const { state, token } = await resolveByTxn(c.env, adapter, txn)
+    // The same resolution `resolveByTxn` gives (also composed by Pro's RPC service), plus the granted
+    // handle this page alone shows: alias-resolves the redirect id, then checks grant -> completing ->
+    // claim -> fail -> ended -> pending. Map each state to its landing response.
+    const { state, token, username } = await landByTxn(c.env, adapter, txn)
 
     // (a) A pending claim exists → hand off to the single-use claim flow via a same-origin redirect.
     if (state === 'claim') {
       return c.redirect(`/claim/${token}`, 302)
     }
 
-    // (b) A grant record exists → access was granted directly (username happy path). Neutral view;
-    // resolveByTxn checked existence only, so no handle/teams/org detail is available to leak here.
+    // (b) A grant record exists → access was granted. The view names the handle it went to, read from
+    // the record by `grantedHandle`, which passes on nothing else.
     if (state === 'granted') {
-      return c.html(template({ brand, view: { kind: 'granted' } }))
+      return c.html(
+        template({
+          brand,
+          view:
+            username === undefined
+              ? { kind: 'granted' }
+              : { kind: 'granted', username },
+        }),
+      )
+    }
+
+    // A revoked transaction with nothing left in KV → a terminal `ended` view, with no poll script.
+    if (state === 'ended') {
+      return c.html(template({ brand, view: { kind: 'ended' } }))
     }
 
     // (c) A terminal-failure marker exists → the grant failed for good (bad handle on a username grant
