@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-06: serves the IAGREED Plugin claim pages.
+// Modified by DOT-Empire on 2026-12-09: the claim pages link the Support page in place of the support email.
 
 import { createWorker } from './create-worker'
 import { createAccessWorkflow } from './workflow/workflow'
@@ -20,6 +21,6 @@ const adapters = [stripe]
 export class AccessWorkflow extends createAccessWorkflow(config, adapters) {}
 const claimTemplate = createIagreedClaimTemplate({
   orderPageUrl: 'https://iagreedplugin.com/confirmation',
-  supportEmail: 'support@iagreedplugin.com',
+  supportUrl: 'https://iagreedplugin.com/support',
 })
 export default createWorker({ adapters, config, claimTemplate })

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Added by DOT-Empire on 2026-12-06: the IAGREED Plugin claim pages, through the template and the claim routes.
 // Modified by DOT-Empire on 2026-12-07: guard against unsupported claims about payments and access.
+// Modified by DOT-Empire on 2026-12-09: every support line links the Support page, never a mailto.
 
 import {
   env as testEnv,
@@ -34,14 +35,14 @@ vi.mock('../src/config/repoaccess.config', () => {
 })
 
 const ORDER_PAGE = 'https://shop.example.test/confirmation'
-const SUPPORT = 'help@example.test'
+const SUPPORT = 'https://shop.example.test/support'
 const SUBMIT = '/*submit-script*/'
 const POLL = '/*poll-script*/'
 const INVITATION = 'https://github.com/orgs/Dots-Plugins/invitation'
 
 const template = createIagreedClaimTemplate({
   orderPageUrl: ORDER_PAGE,
-  supportEmail: SUPPORT,
+  supportUrl: SUPPORT,
 })
 const brand: Branding = { name: 'Acme Kits', logoUrl: '', faviconUrl: '' }
 
@@ -79,6 +80,17 @@ const scenesIn = (html: string) =>
 const tagWithId = (html: string, id: string) =>
   new RegExp(`<[a-z]+\\b[^>]*\\bid="${id}"[^>]*>`).exec(html)?.[0]
 
+/** Every anchor in `markup` that opens the Support page. */
+const supportLinksIn = (markup: string, address = SUPPORT) =>
+  [...markup.matchAll(/<a\b[^>]*\bhref="([^"]*)"/g)].filter(
+    (m) => m[1] === address,
+  )
+
+/** The card of a page that shows one screen: everything a buyer reads beside the scene. */
+const cardOf = (html: string) =>
+  /<div class="card">([\s\S]*?)<\/div>\s*<div class="stage"/.exec(html)?.[1] ??
+  ''
+
 const pageText = (markup: string) =>
   markup
     .replace(/<[^>]*>/g, ' ')
@@ -112,13 +124,23 @@ const ownOrigin = (address: string) =>
 
 describe('every claim view renders through the IAGREED template', () => {
   it.each(KINDS)(
-    '%s opens with a doctype and carries its scene, the logo and the support address',
+    '%s opens with a doctype and carries its scene, the logo and a link to the Support page',
     async (kind) => {
       const html = await render(VIEWS[kind])
       expect(html.slice(0, 15).toLowerCase()).toBe('<!doctype html>')
       expect(scenesIn(html)).toContain(scenePath(kind))
       expect(tagWithId(html, 'iagreed-plugin-logo')).toMatch(/^<svg\b/)
-      expect(html).toContain(`href="mailto:${SUPPORT}"`)
+      expect(supportLinksIn(html)).not.toHaveLength(0)
+      expect(html).not.toContain('mailto:')
+    },
+  )
+
+  it.each(['failed', 'invalid', 'ended'] as const)(
+    "%s sends the buyer to the Support page from the screen's own card",
+    async (kind) => {
+      const card = cardOf(await render(VIEWS[kind]))
+      expect(supportLinksIn(card)).toHaveLength(1)
+      expect(card).not.toContain('mailto:')
     },
   )
 
@@ -175,7 +197,8 @@ describe('every claim view renders through the IAGREED template', () => {
         html,
       )?.[1] ?? ''
 
-    expect(slowPanel).toContain(`href="mailto:${SUPPORT}"`)
+    expect(supportLinksIn(slowPanel)).toHaveLength(1)
+    expect(slowPanel).not.toContain('mailto:')
     const text = pageText(slowPanel)
     expect(text).not.toMatch(/\bclaim (?:is|are|was|were) (?:both )?saved\b/i)
     expect(text).not.toMatch(
@@ -472,7 +495,10 @@ describe('both deploy entries serve the IAGREED pages', () => {
     const html = await res.text()
     expect(scenesIn(html)).toEqual([scenePath('invalid')])
     expect(tagWithId(html, 'iagreed-plugin-logo')).toBeDefined()
-    expect(html).toContain('href="mailto:support@iagreedplugin.com"')
+    expect(
+      supportLinksIn(html, 'https://iagreedplugin.com/support'),
+    ).not.toHaveLength(0)
+    expect(html).not.toContain('mailto:')
     expect(html).not.toBe(await coreDefault())
   })
 })
