@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Added by DOT-Empire on 2026-12-06: the IAGREED Plugin claim pages, passed to createWorker({ claimTemplate }).
 // Modified by DOT-Empire on 2026-12-06: ended and taking-longer copy reflects only what the page knows.
+// Modified by DOT-Empire on 2026-12-09: every support line links the Support page in place of an email address.
 
 import { raw } from 'hono/html'
 import type { Child } from 'hono/jsx'
@@ -45,8 +46,8 @@ const ACCEPT_STEP = 'Step 2 of 3'
 export interface IagreedClaimTemplateOptions {
   /** The buyer's order page, where the install steps continue after the invite is accepted. */
   orderPageUrl: string
-  /** The address every screen's footer and every dead end points the buyer at. */
-  supportEmail: string
+  /** The Support page every screen's footer and every dead end links the buyer to. */
+  supportUrl: string
 }
 
 const SCREEN: Record<
@@ -232,14 +233,10 @@ const Logo = () => (
   </svg>
 )
 
-const SupportLink = (props: { email: string }) => (
-  <a href={`mailto:${props.email}`}>{props.email}</a>
-)
-
 const Page = (props: {
   brand: Branding
   screen: ClaimScreen
-  supportEmail: string
+  supportUrl: string
   children: Child
 }) => {
   const { title, step } = SCREEN[props.screen]
@@ -266,8 +263,8 @@ const Page = (props: {
           <main>{props.children}</main>
           <footer class="foot">
             <span>
-              Stuck? Email <SupportLink email={props.supportEmail} />. An agent
-              replies right away, or I do within 24 hours.
+              Stuck? <a href={props.supportUrl}>Open a support ticket</a>. An
+              agent replies right away, or I do within 24 hours.
             </span>
             <span>{props.brand.name}</span>
           </footer>
@@ -468,22 +465,20 @@ const ClaimBusy = (props: { token: string }) => (
 
 // The taking-longer screen comes first and hidden, as `bytxn-slow`. Core's poll script reveals it
 // once it stops polling, and the stylesheet then hides the setting-up screen after it.
-const ClaimPending = (props: { pollScript: string; supportEmail: string }) => (
+const ClaimPending = (props: { pollScript: string; supportUrl: string }) => (
   <>
     <Screen screen="slow" id="bytxn-slow" hidden>
       <p class="eyebrow">Still waiting</p>
       <h1>This is taking longer than usual</h1>
       <p class="warn">
         This page hasn't confirmed your access. Refresh it once. If it's still
-        here, email <SupportLink email={props.supportEmail} /> from the address
-        you used at checkout so we can check your order and access.
+        here, <a href={props.supportUrl}>open a support ticket</a> with the
+        address you used at checkout so we can check your order and access.
       </p>
       <a class="btn" href="">
         Refresh this page
       </a>
-      <p class="hint">
-        Tell us what you see on this page, too.
-      </p>
+      <p class="hint">Tell us what you see on this page, too.</p>
     </Screen>
     <Screen screen="pending">
       <p class="eyebrow">Almost there</p>
@@ -546,25 +541,25 @@ const ClaimGranted = (props: { username?: string; orderPageUrl: string }) => (
   </Screen>
 )
 
-const ClaimFailed = (props: { supportEmail: string; orderPageUrl: string }) => (
+const ClaimFailed = (props: { supportUrl: string; orderPageUrl: string }) => (
   <Screen screen="failed">
     <p class="eyebrow broke">Something broke</p>
     <h1>
       That didn't work. <strong>Not your fault.</strong>
     </h1>
     <p>I couldn't finish setting up your access. Your purchase is safe.</p>
-    <a class="btn" href={`mailto:${props.supportEmail}`}>
-      Email support →
+    <a class="btn" href={props.supportUrl}>
+      Open a support ticket →
     </a>
     <p class="hint">
-      Send it from the email you paid with, so we can find your order. We'll add
-      you by hand. In the meantime, the ZIP download on{' '}
+      Give it the email you paid with, so we can find your order. We'll add you
+      by hand. In the meantime, the ZIP download on{' '}
       <a href={props.orderPageUrl}>your order page</a> still works.
     </p>
   </Screen>
 )
 
-const ClaimInvalid = (props: { supportEmail: string }) => (
+const ClaimInvalid = (props: { supportUrl: string }) => (
   <Screen screen="invalid">
     <p class="eyebrow">Link closed</p>
     <h1>This link doesn't work anymore</h1>
@@ -580,14 +575,14 @@ const ClaimInvalid = (props: { supportEmail: string }) => (
         <b>Got a refund?</b> Then your access has ended, and so has this link.
       </li>
       <li>
-        <b>Neither?</b> Email <SupportLink email={props.supportEmail} /> from
-        the email you paid with, and we'll sort it out.
+        <b>Neither?</b> <a href={props.supportUrl}>Open a support ticket</a>{' '}
+        with the email you paid with, and we'll sort it out.
       </li>
     </ul>
   </Screen>
 )
 
-const ClaimEnded = (props: { supportEmail: string }) => (
+const ClaimEnded = (props: { supportUrl: string }) => (
   <Screen screen="ended">
     <p class="eyebrow">Access ended</p>
     <h1>
@@ -598,8 +593,9 @@ const ClaimEnded = (props: { supportEmail: string }) => (
       link is closed.
     </p>
     <p class="hint">
-      Think that's a mistake? Email <SupportLink email={props.supportEmail} />{' '}
-      from the email you paid with, and we'll look into it.
+      Think that's a mistake?{' '}
+      <a href={props.supportUrl}>Open a support ticket</a> with the email you
+      paid with, and we'll look into it.
     </p>
   </Screen>
 )
@@ -607,11 +603,11 @@ const ClaimEnded = (props: { supportEmail: string }) => (
 /** The IAGREED Plugin's claim template, for `createWorker({ claimTemplate })`. */
 export function createIagreedClaimTemplate({
   orderPageUrl,
-  supportEmail,
+  supportUrl,
 }: IagreedClaimTemplateOptions): ClaimTemplate {
   return ({ brand, view }) => {
     const page = (screen: ClaimScreen, body: Child) => (
-      <Page brand={brand} screen={screen} supportEmail={supportEmail}>
+      <Page brand={brand} screen={screen} supportUrl={supportUrl}>
         {body}
       </Page>
     )
@@ -646,10 +642,7 @@ export function createIagreedClaimTemplate({
       case 'pending':
         return page(
           'pending',
-          <ClaimPending
-            pollScript={view.pollScript}
-            supportEmail={supportEmail}
-          />,
+          <ClaimPending pollScript={view.pollScript} supportUrl={supportUrl} />,
         )
       case 'granted':
         return page(
@@ -659,15 +652,12 @@ export function createIagreedClaimTemplate({
       case 'failed':
         return page(
           'failed',
-          <ClaimFailed
-            supportEmail={supportEmail}
-            orderPageUrl={orderPageUrl}
-          />,
+          <ClaimFailed supportUrl={supportUrl} orderPageUrl={orderPageUrl} />,
         )
       case 'invalid':
-        return page('invalid', <ClaimInvalid supportEmail={supportEmail} />)
+        return page('invalid', <ClaimInvalid supportUrl={supportUrl} />)
       case 'ended':
-        return page('ended', <ClaimEnded supportEmail={supportEmail} />)
+        return page('ended', <ClaimEnded supportUrl={supportUrl} />)
     }
   }
 }

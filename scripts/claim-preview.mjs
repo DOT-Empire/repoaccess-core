@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Added by DOT-Empire on 2026-12-06: renders every IAGREED Plugin claim screen locally, without a purchase.
+// Modified by DOT-Empire on 2026-12-09: passes the Support page's address in place of the support email.
 
 // Serves every claim screen the IAGREED Plugin template renders, with sample values, beside the
 // worker's own static assets, so each can be looked at and captured without a purchase:
@@ -54,7 +55,7 @@ rmSync(scratch, { recursive: true, force: true })
 
 const template = createIagreedClaimTemplate({
   orderPageUrl: 'https://iagreedplugin.com/confirmation',
-  supportEmail: 'support@iagreedplugin.com',
+  supportUrl: 'https://iagreedplugin.com/support',
 })
 const brand = { name: 'Dots Plugins', logoUrl: '', faviconUrl: '' }
 const token = 'preview'
