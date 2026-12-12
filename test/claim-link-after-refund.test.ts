@@ -2,6 +2,7 @@
 // Copyright (C) 2026 DOT-Empire
 // Added by DOT-Empire on 2026-12-06: the claim link through a Stripe purchase, its claim, and its
 // refund or dispute.
+// Modified by DOT-Empire on 2026-12-12: the same walk for a Whop purchase.
 
 import {
   env as testEnv,
@@ -11,6 +12,7 @@ import {
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { createWorker } from '../src/create-worker'
 import { stripe } from '../src/adapters/stripe'
+import { whop } from '../src/adapters/whop'
 import { executeAccessWorkflow } from '../src/workflow/workflow'
 import { claimSubmittedKey } from '../src/kv-keys'
 import {
@@ -19,14 +21,16 @@ import {
 } from '../src/claim/claim-template'
 import type {
   AccessWorkflowParams,
+  PaymentAdapter,
   ProductTeamMap,
   RepoAccessConfig,
   RevokePolicy,
 } from '../src/types'
 import { hmacHex, makeStep } from './helpers'
 import * as fx from './fixtures/stripe'
+import * as whopFx from './fixtures/whop'
 
-// The claim link a buyer keeps, `/claim/by-txn/stripe/<pi>`, walked through the real worker: the Stripe
+// The claim link a buyer keeps, `/claim/by-txn/<adapter>/<id>`, walked through the real worker: the
 // webhook route, the claim routes, and every Workflow instance they enqueue run through the real engine
 // against the pool's KV and claim guard. GitHub is the one boundary replaced, by a fake that remembers
 // team membership. What is asserted is the view the link hands its template and whether the page polls.
@@ -43,14 +47,48 @@ afterEach(async () => {
 })
 
 const SECRET = 'whsec_test_secret'
-const TXN = 'pi_test_123'
-const LINK = `/claim/by-txn/stripe/${TXN}`
 const POLL_MARKER = 'repoaccess_bytxn'
 
-function configFor(revoke_policy: RevokePolicy): RepoAccessConfig {
+/** The processor a purchase was paid through: its adapter, one sale with no handle, and its signer. */
+interface Processor {
+  adapter: PaymentAdapter
+  product: string
+  txn: string
+  sale: string
+  sign: (raw: string) => Promise<RequestInit>
+}
+
+const STRIPE: Processor = {
+  adapter: stripe,
+  product: 'prod_ABC',
+  txn: 'pi_test_123',
+  sale: fx.paymentIntentNoHandle.raw,
+  sign: async (raw) => {
+    const t = Math.floor(Date.now() / 1000)
+    const v1 = await hmacHex('SHA-256', SECRET, `${t}.${raw}`)
+    return {
+      method: 'POST',
+      body: raw,
+      headers: { 'stripe-signature': `t=${t},v1=${v1}` },
+    }
+  },
+}
+
+const WHOP: Processor = {
+  adapter: whop,
+  product: 'prod_whop_ABC',
+  txn: 'pay_test_123',
+  sale: whopFx.paymentSucceeded.raw,
+  sign: (raw) => whopFx.whopDelivery(raw),
+}
+
+function configFor(
+  revoke_policy: RevokePolicy,
+  { adapter, product }: Processor,
+): RepoAccessConfig {
   const productTeamMap: ProductTeamMap = {
-    stripe: {
-      prod_ABC: { teams: ['kit-pro'], grant_mode: 'claim', revoke_policy },
+    [adapter.name]: {
+      [product]: { teams: ['kit-pro'], grant_mode: 'claim', revoke_policy },
     },
     defaults: { teams: [], revoke_policy: { mode: 'log_only' } },
   }
@@ -95,18 +133,24 @@ function fakeGithub() {
  * One buyer's worker: the routes, plus a `run()` that executes every Workflow instance the routes have
  * enqueued since its last call, in order, the way the platform would once each one is picked up.
  */
-function buyerWorker(revoke_policy: RevokePolicy = { mode: 'auto_revoke' }) {
-  const config = configFor(revoke_policy)
+function buyerWorker(
+  revoke_policy: RevokePolicy = { mode: 'auto_revoke' },
+  processor: Processor = STRIPE,
+) {
+  const { adapter } = processor
+  const link = `/claim/by-txn/${adapter.name}/${processor.txn}`
+  const config = configFor(revoke_policy, processor)
   const createBatch = vi.fn(async () => [])
   const env = {
     ...testEnv,
     GITHUB_TOKEN: 'test_token',
     STRIPE_WEBHOOK_SECRET: SECRET,
+    WHOP_WEBHOOK_SECRET: whopFx.WHOP_SECRET,
     ACCESS_WORKFLOW: { create: vi.fn(), createBatch },
   } as unknown as CloudflareBindings
   const views: ClaimView[] = []
   const app = createWorker({
-    adapters: [stripe],
+    adapters: [stripe, whop],
     config,
     claimTemplate: (ctx) => {
       views.push(ctx.view)
@@ -119,13 +163,10 @@ function buyerWorker(revoke_policy: RevokePolicy = { mode: 'auto_revoke' }) {
     app.request(path, init, env)
 
   async function webhook(raw: string) {
-    const t = Math.floor(Date.now() / 1000)
-    const v1 = await hmacHex('SHA-256', SECRET, `${t}.${raw}`)
-    const res = await request('/wh/stripe/whpath', {
-      method: 'POST',
-      body: raw,
-      headers: { 'stripe-signature': `t=${t},v1=${v1}` },
-    })
+    const res = await request(
+      `/wh/${adapter.name}/whpath`,
+      await processor.sign(raw),
+    )
     expect(res.status).toBe(200)
   }
 
@@ -148,7 +189,7 @@ function buyerWorker(revoke_policy: RevokePolicy = { mode: 'auto_revoke' }) {
   /** Open the claim link: its status, the view it rendered (if any), and whether the page polls. */
   async function open() {
     const before = views.length
-    const res = await request(LINK)
+    const res = await request(link)
     const html = await res.text()
     return {
       status: res.status,
@@ -161,7 +202,7 @@ function buyerWorker(revoke_policy: RevokePolicy = { mode: 'auto_revoke' }) {
 
   /** Pay with no handle, follow the link to the claim, confirm `octocat`, and let the grant finish. */
   async function claimedPurchase() {
-    await webhook(fx.paymentIntentNoHandle.raw)
+    await webhook(processor.sale)
     await run()
     const toClaim = await open()
     expect(toClaim.status).toBe(302)
@@ -171,7 +212,7 @@ function buyerWorker(revoke_policy: RevokePolicy = { mode: 'auto_revoke' }) {
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
     })
     expect(submit.status).toBe(303)
-    expect(submit.headers.get('location')).toBe(LINK)
+    expect(submit.headers.get('location')).toBe(link)
   }
 
   return { webhook, run, open, claimedPurchase }
@@ -183,8 +224,8 @@ function buyerWorker(revoke_policy: RevokePolicy = { mode: 'auto_revoke' }) {
  * a link refunded within those minutes of its claim polls `pending` until then. The pool's KV cannot
  * advance its clock, so the lapse is the delete KV's own expiry would make.
  */
-async function completingMarkerLapses() {
-  await testEnv.ENTITLEMENTS.delete(claimSubmittedKey('stripe', TXN))
+async function completingMarkerLapses({ adapter, txn }: Processor = STRIPE) {
+  await testEnv.ENTITLEMENTS.delete(claimSubmittedKey(adapter.name, txn))
 }
 
 describe('the claim link after a refund or dispute', () => {
@@ -291,6 +332,62 @@ describe('the claim link after a refund or dispute', () => {
       username: 'octocat',
     })
   })
+})
+
+describe('the claim link of a Whop order', () => {
+  const ENDS = [
+    ['a full refund', whopFx.refund('refund.created', 'succeeded').raw],
+    [
+      'a partial refund',
+      whopFx.refund('refund.updated', 'succeeded', '40.0').raw,
+    ],
+    [
+      'a formal dispute',
+      whopFx.dispute('dispute.created', 'needs_response').raw,
+    ],
+  ] as const
+
+  it.each(ENDS)(
+    '%s after the claim removes the buyer, and the link shows the ended view',
+    async (_label, notice) => {
+      const members = fakeGithub()
+      const buyer = buyerWorker({ mode: 'auto_revoke' }, WHOP)
+      await buyer.claimedPurchase()
+      await buyer.run()
+      expect((await buyer.open()).view).toEqual({
+        kind: 'granted',
+        username: 'octocat',
+      })
+      expect([...members]).toEqual(['kit-pro:octocat'])
+
+      await buyer.webhook(notice)
+      await buyer.run()
+
+      expect([...members]).toEqual([])
+      await completingMarkerLapses(WHOP)
+      expect((await buyer.open()).view).toEqual({ kind: 'ended' })
+    },
+  )
+
+  it.each(ENDS)(
+    '%s before any claim closes the link, where it led to the claim before',
+    async (_label, notice) => {
+      const members = fakeGithub()
+      const buyer = buyerWorker({ mode: 'auto_revoke' }, WHOP)
+      await buyer.webhook(WHOP.sale)
+      await buyer.run()
+      expect((await buyer.open()).status).toBe(302)
+
+      await buyer.webhook(notice)
+      await buyer.run()
+
+      const link = await buyer.open()
+      expect(link.status).toBe(200)
+      expect(link.location).toBeNull()
+      expect(link.view).toEqual({ kind: 'ended' })
+      expect([...members]).toEqual([])
+    },
+  )
 })
 
 describe('the claim link before its access is settled still polls', () => {
