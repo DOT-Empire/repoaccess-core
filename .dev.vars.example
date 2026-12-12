@@ -1,4 +1,5 @@
 # .dev.vars.example - SANDBOX/TEST secrets template. Placeholders only, NO real values.
+# Modified by DOT-Empire on 2026-12-12: names Whop's webhook secret.
 #
 # Copy this to `.dev.vars` (the real file is gitignored and never committed), then replace each
 # `__REPLACE_ME__` with YOUR value. Deploy uploads them: `npx wrangler deploy --secrets-file .dev.vars`.
@@ -18,6 +19,13 @@ STRIPE_WEBHOOK_SECRET=__REPLACE_ME__
 # lives in your Stripe webhook URL. Generate: openssl rand -hex 16. Kept commented just so you don't
 # lose it - the worker never reads it.
 # STRIPE_WEBHOOK_PATH="REPLACE_WITH_openssl_rand_-hex_16"
+
+# OPTIONAL - Whop webhook signing secret (ws_…, the whole string, prefix included). Only set this if you
+# also sell through Whop. In this sandbox/test file: the secret of the webhook in your Whop sandbox account.
+# The webhook's URL is /wh/whop/<any path>, its API version 2026-12-09-3, and its events payment.succeeded,
+# refund.created, refund.updated, dispute.created and dispute.updated. While this is unset the worker
+# refuses every Whop delivery. It is NOT in `secrets.required`, so no deploy checks it for you.
+# WHOP_WEBHOOK_SECRET=__REPLACE_ME__
 
 # OPTIONAL - outbound signed event delivery. Only set this if you also set `eventWebhook.url` in
 # src/config/repoaccess.config.ts (the destination is config, not an env var).
