@@ -1,3 +1,5 @@
+<!-- Modified by DOT-Empire on 2026-12-21: the Stripe event list names payment_intent.succeeded. -->
+
 # Deliver GitHub repo access on payment - setup guide
 
 > _There are two ways to run RepoAccess Core, and this guide covers one of them._
@@ -307,9 +309,11 @@ support.
      segment for obscurity. It lives **only in this webhook URL** (and your own notes) - it is **not** a
      worker secret. Stripe signs every delivery, and signature verification is the real gate, so the
      worker doesn't validate the path.
-   - **Subscribe to exactly these four events:** `checkout.session.completed` (the purchase),
+   - **Subscribe to exactly these five events:** `checkout.session.completed` (the purchase),
      `checkout.session.async_payment_succeeded` (a purchase paid by a delayed method, such as a bank
-     debit, once the money settles), `charge.refunded`, and `charge.dispute.created` (the chargeback).
+     debit, once the money settles), `payment_intent.succeeded` (a purchase through your own payment
+     form, with `product_id` in the PaymentIntent's metadata), `charge.refunded`, and
+     `charge.dispute.created` (the chargeback).
 3. **Copy the webhook signing secret** (`whsec_…`) - it becomes the `STRIPE_WEBHOOK_SECRET` secret in
    Step 6.
 4. **Set `metadata.product_id`** on your Checkout Session / Payment Link (and, for `username` mode,

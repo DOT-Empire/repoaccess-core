@@ -1,3 +1,5 @@
+<!-- Modified by DOT-Empire on 2026-12-21: the Stripe adapter's event list names payment_intent.succeeded. -->
+
 # RepoAccess by EdgeKits
 
 **Sell access to a private GitHub repo on your own infrastructure, with the payment provider you
@@ -210,7 +212,8 @@ Add the Cloudflare bindings (Workflow, KV, Durable Object), put your secrets (`G
 ## What's in core
 
 - **Stripe** adapter: HMAC-verified `checkout.session.completed`,
-  `checkout.session.async_payment_succeeded`, `charge.refunded`, `charge.dispute.created`.
+  `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`,
+  `charge.dispute.created`.
 - **Grant and revoke** engine: a durable Cloudflare Workflow, idempotent on retried webhooks, GitHub
   rate-limit backoff, and reconciliation around manual changes.
 - **Claim flow**: a one-time claim link plus a single-flight Durable Object so two submissions can't

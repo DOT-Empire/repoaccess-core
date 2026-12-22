@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-21: the webhook screen and its wrong-events answer list payment_intent.succeeded.
 
 import { describe, it, expect } from 'vitest'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -840,16 +841,17 @@ describe('screen wording', () => {
     expect(record.text).toContain(
       '**Developers -> Webhooks (Event destinations) -> Add destination**',
     )
-    // Four, not three: `checkout.session.async_payment_succeeded` is what grants a buyer who paid by a
-    // delayed method, and an endpoint without it never grants them.
+    // Five, not three: `checkout.session.async_payment_succeeded` grants a buyer who paid by a delayed
+    // method, `payment_intent.succeeded` one who paid through the seller's own payment form, and an
+    // endpoint without them never grants those buyers.
     expect(record.text).toContain(
-      'Events - send exactly these four: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `charge.refunded`, `charge.dispute.created`.',
+      'Events - send exactly these five: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`, `charge.dispute.created`.',
     )
     expect(record.text).toContain('**Configure destination -> Endpoint URL:**')
     // The events really are asked for before the URL, so the screen must not send the deployer hunting
     // for a URL field that is not on screen yet.
     expect(
-      record.text!.indexOf('Events - send exactly these four'),
+      record.text!.indexOf('Events - send exactly these five'),
     ).toBeLessThan(
       record.text!.indexOf('Configure destination -> Endpoint URL'),
     )
@@ -4572,6 +4574,15 @@ describe('a question is answered from recovery, never off-path', () => {
     const record = currentRecord(await advance(state, 'which events?', deps))
     expect(record).not.toHaveProperty('action')
     expect(record.modes!.map((m) => m.when)).toContain('wrong events selected')
+  })
+
+  it('the wrong-events answer lists the same five events as the webhook screen', async () => {
+    const { state, deps } = await driveTo('webhook-secret', 'sandbox', 'full')
+    const record = currentRecord(await advance(state, 'which events?', deps))
+    const mode = record.modes!.find((m) => m.when === 'wrong events selected')!
+    expect(mode.text).toContain(
+      'Send exactly these five: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`, `charge.dispute.created`.',
+    )
   })
 
   it('a question runs no verify - it asks nothing of GitHub', async () => {
