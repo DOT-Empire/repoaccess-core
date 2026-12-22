@@ -1,4 +1,5 @@
 <!-- Modified by DOT-Empire on 2026-12-06: the claim link's granted page names the account, and an ended page. -->
+<!-- Modified by DOT-Empire on 2026-12-21: the Stripe event lists name payment_intent.succeeded. -->
 
 # RepoAccess - Stripe setup and test guide (Core)
 
@@ -208,13 +209,15 @@ needs it. Open `/health` and confirm `{"status":"ok"}`.
    destination). The current flow takes the **events first**, then the destination type, then the URL:
    - **Payload style:** **Snapshot** (preselected), and leave the **API version** at its default. Set
      these before the events: changing the payload style clears the events already selected.
-   - **Events (select these four):** `checkout.session.completed`,
-     `checkout.session.async_payment_succeeded`, `charge.refunded`, `charge.dispute.created`. The
-     fourth is for delayed payment methods such as bank debits and vouchers: Stripe completes the
-     checkout before that money arrives, and `checkout.session.async_payment_succeeded` is the event
-     that grants those buyers once it does. If your webhook endpoint already exists with only the other
-     three, add `checkout.session.async_payment_succeeded` to it in the Stripe dashboard, or buyers who
-     pay with a delayed method are never granted.
+   - **Events (select these five):** `checkout.session.completed`,
+     `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`,
+     `charge.dispute.created`. The second is for delayed payment methods such as bank debits and
+     vouchers: Stripe completes the checkout before that money arrives, and
+     `checkout.session.async_payment_succeeded` is the event that grants those buyers once it does. The
+     third grants a buyer who pays through your own payment form, with `product_id` in the
+     PaymentIntent's metadata. On a Payment Link sale it grants nothing, and the worker's log says so,
+     because the checkout event makes the grant. If your webhook endpoint already exists without either
+     of these, add it in the Stripe dashboard, or the buyers it covers are never granted.
    - **Destination type:** **Webhook endpoint**.
    - **Endpoint URL:** `https://<your-worker>.workers.dev/wh/stripe/<SECRET_PATH>`, where `<SECRET_PATH>`
      is a random hard-to-guess string you generate:
@@ -395,9 +398,9 @@ prove a setup is a decision you make deliberately, not one a script walks you in
 Stripe keeps test and live data apart, so nothing you built in a sandbox exists in live mode. **The
 steps are the ones you already did**, and you already know how to do them - only now in the live
 dashboard: create the product, create the Payment Link (with the same GitHub-handle field and the same
-redirect), and add the webhook endpoint (same worker URL, same four events -
-`checkout.session.completed`, `checkout.session.async_payment_succeeded`, `charge.refunded`,
-`charge.dispute.created`).
+redirect), and add the webhook endpoint (same worker URL, same five events -
+`checkout.session.completed`, `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`,
+`charge.refunded`, `charge.dispute.created`).
 
 The labels are not necessarily the ones section 4 names, because those are the sandbox ones. The three
 actions are the same three, in the same order.
