@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: the teams of an order line are checked.
 
 import { describe, it, expect } from 'vitest'
 import {
+  assertLineTeams,
   assertProductTeamMap,
   resolveProductConfig,
 } from '../src/config/config'
@@ -25,6 +27,17 @@ describe('assertProductTeamMap', () => {
     expect(() =>
       assertProductTeamMap(null as unknown as ProductTeamMap),
     ).toThrow(/defaults/)
+  })
+})
+
+describe('assertLineTeams', () => {
+  it('takes a config with none, or one naming a team for every product', () => {
+    expect(() => assertLineTeams(undefined)).not.toThrow()
+    expect(() => assertLineTeams({ 'my-plugin': ['core'] })).not.toThrow()
+  })
+
+  it('refuses an entry that names no team, which would sell a product that gives nothing', () => {
+    expect(() => assertLineTeams({ 'my-plugin': [] })).toThrow(/my-plugin/)
   })
 })
 

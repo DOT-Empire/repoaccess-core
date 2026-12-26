@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: a refund that names a product has an id of its own.
 
 import { describe, it, expect } from 'vitest'
 import {
@@ -47,6 +48,23 @@ describe('workflowInstanceId', () => {
     const a = await workflowInstanceId('stripe', 'refund', 'bad id A', true)
     const b = await workflowInstanceId('stripe', 'refund', 'bad id B', true)
     expect(a).not.toBe(b)
+  })
+
+  it('a refund that names a product has an id of its own, for each product, at any length', async () => {
+    const refundId = (txn: string, line?: string) =>
+      workflowInstanceId('stripe', 'refund', txn, false, line)
+    expect(await refundId('pi_123', 'sales-stack')).not.toBe(
+      await refundId('pi_123'),
+    )
+    const long = 'x'.repeat(39)
+    const ids = await Promise.all(
+      ['a', 'b'].map((last) => refundId('y'.repeat(60), long + last)),
+    )
+    expect(ids[0]).not.toBe(ids[1])
+    for (const id of ids) {
+      expect(id.length).toBeLessThanOrEqual(MAX_WORKFLOW_INSTANCE_ID_LENGTH)
+      expect(WORKFLOW_INSTANCE_ID_PATTERN.test(id)).toBe(true)
+    }
   })
 
   it('over-long transaction_id → hashed, ≤100 chars, valid', async () => {

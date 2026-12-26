@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: an order of several products is kept, and ends, line by line.
 
 import { DurableObject } from 'cloudflare:workers'
 import { revokeGate } from '../config/config'
 import { GRANT_TTL_SEC } from '../kv-keys'
+import { standingLines, teamsOf, type OrderLine } from '../lines'
 import type { GrantOrigin, RevokePolicy } from '../types'
 
 /**
@@ -68,11 +70,14 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * living in the class that already exists means the upgrade is a deploy: no new binding, no new class,
  * no migration for anyone who runs this worker.
  *
- * The two roles never share state. A ledger object carries `role: 'buyer_ledger'` and keeps its entries
+ * The roles never share state. A ledger object carries `role: 'buyer_ledger'` and keeps its entries
  * under `ledger:{adapter}:{transaction_id}`; a transaction object carries no role key (every object
  * written before the ledger existed is a transaction object) and never has a `ledger:` key. Every method
  * checks the role it is called under and throws on the wrong one, `alarm()` dispatches on it, and the
  * ledger's methods refuse an object that already holds transaction state.
+ * A history guard carries `role: 'buyer_login_history_blocked'` once a login has claimed or left.
+ * The departure guard also tracks which generation of claims can be reused. These guards have no alarm
+ * and live under `buyer:history:`, where a valid GitHub login cannot collide with them.
  *
  * An entry is REGISTERED by the grant after its entry check and before its first GitHub write, and it
  * counts from that moment, committed or not: a grant still in flight will write the team, so a refund
@@ -84,8 +89,17 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * A transaction the ledger has never heard of (a grant made before the ledger existed) is UNKNOWN to it,
  * never "not entitled": removing it changes nothing and records no debt, and nothing in the ledger speaks
  * for it, so a refund of it removes its teams exactly as before unless a registered purchase still
- * entitles them. Each entry expires `GRANT_TTL_SEC` after registration, with the grant record it stands
- * beside.
+ * entitles them. Standalone entries registered but never written lapse after `GRANT_TTL_SEC`.
+ * Written entries keep their teams independently of the grant lookup window.
+ *
+ * AN ORDER OF SEVERAL PRODUCTS ENDS LINE BY LINE. Its grant carries `lines`, every line of the order,
+ * and a refund that names one of them ends that line alone. The transaction moves to `revoked` only when
+ * no line is left standing, so `revoked` still means the whole purchase is dead. Which lines have ended
+ * is worked out from the recorded refunds each time it is asked (`standingLines`), never stored as a
+ * second answer that could disagree with them. A grant's `teams` are the teams still in place, narrowed
+ * once a line's team has been withdrawn (`dropTeams`), so a withdrawal that failed is found again by the
+ * next refund event. In the buyer's ledger the entry holds only the lines that stand, and never expires:
+ * it is what says who still owns an add-on after the grant record has gone.
  */
 
 export type AcquireResult =
@@ -103,13 +117,18 @@ export type GuardStatus =
 export interface RefundFacts {
   event_type: 'refund' | 'chargeback' | 'access_ended'
   is_full_refund: boolean | null
+  /** The one line the refund named, on a refund that named one. */
+  line?: string
 }
 
 /** The guard's copy of a committed grant: the same facts the KV grant record carries. */
 export interface GrantCopy {
   github_username: string
   org: string
+  /** The teams in place. On an order with lines, those a refunded line gave are gone from it. */
   teams: string[]
+  /** Every line of an order of several products, ended ones included. */
+  lines?: OrderLine[]
   product_id: string
   granted_at: string
   origin?: GrantOrigin
@@ -128,29 +147,40 @@ export interface GuardSnapshot {
 }
 
 export type CommitResult =
-  | { committed: true; sequence: number }
+  // `refunds` comes with an order of several products, whose grant goes on to end the lines they name.
+  | { committed: true; sequence: number; refunds?: RefundFacts[] }
   | { committed: false; snapshot: GuardSnapshot }
 
 /**
  * One transaction in a buyer's ledger: the teams it entitles and when the entry lapses; which of them
  * its grant wrote (absent until the grant has written them); and the teams a revoke kept on its account
- * and that its end must withdraw if it never commits.
+ * and that its end must withdraw if it never commits. `lines` are the lines of an order of several
+ * products that still stand, and `teams` is then every team those lines give.
  */
 export interface LedgerEntry {
   teams: string[]
+  lines?: OrderLine[]
   expires_at: number
   written?: string[]
   owed?: string[]
 }
 
-function unionOfTeams(entries: Iterable<LedgerEntry>): string[] {
-  const teams = new Set<string>()
-  for (const entry of entries) for (const slug of entry.teams) teams.add(slug)
-  return [...teams]
-}
-
 const LEDGER_ROLE = 'buyer_ledger'
 const LEDGER_PREFIX = 'ledger:'
+const HISTORY_BLOCKED_ROLE = 'buyer_login_history_blocked'
+// A date rather than no date at all, so an older worker still counts the entry after a rollback.
+const NEVER_LAPSES_AT = Date.UTC(2200, 0, 1)
+
+function ledgerExpiry(entry: LedgerEntry): number {
+  // Surviving standalone rows from earlier workers still carry a finite expiry after the grant wrote.
+  return entry.written === undefined ? entry.expires_at : NEVER_LAPSES_AT
+}
+
+interface BuyerDeparture {
+  generation: number
+  pending: boolean
+}
+
 // Every key a transaction object can hold. A ledger method finding any of them refuses to run.
 const TRANSACTION_KEYS = [
   'status',
@@ -161,6 +191,41 @@ const TRANSACTION_KEYS = [
 ]
 
 export class ClaimGuard extends DurableObject {
+  async hasBlockedBuyerHistory(): Promise<boolean> {
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === HISTORY_BLOCKED_ROLE) return true
+    if (role !== undefined || (await this.ctx.storage.get(TRANSACTION_KEYS)).size > 0)
+      throw new Error('ClaimGuard: a history method was called on another guard')
+    return false
+  }
+
+  async blockBuyerHistory(): Promise<void> {
+    if (await this.hasBlockedBuyerHistory()) return
+    await this.ctx.storage.put('role', HISTORY_BLOCKED_ROLE)
+  }
+
+  async buyerDeparture(): Promise<BuyerDeparture> {
+    if (!(await this.hasBlockedBuyerHistory())) return { generation: 0, pending: false }
+    return (await this.ctx.storage.get<BuyerDeparture>('departure')) ?? {
+      generation: 1,
+      pending: false,
+    }
+  }
+
+  /** Invalidate the generation of every existing claim before attempting organization removal. */
+  async beginBuyerDeparture(): Promise<number> {
+    const generation = (await this.buyerDeparture()).generation + 1
+    const departure: BuyerDeparture = { generation, pending: true }
+    await this.ctx.storage.put({ role: HISTORY_BLOCKED_ROLE, departure })
+    return generation
+  }
+
+  async finishBuyerDeparture(generation: number): Promise<void> {
+    const departure = await this.buyerDeparture()
+    if (departure.generation === generation && departure.pending)
+      await this.ctx.storage.put('departure', { generation, pending: false })
+  }
+
   async acquire(): Promise<AcquireResult> {
     await this.asTransaction()
     const status = (await this.ctx.storage.get<GuardStatus>('status')) ?? 'idle'
@@ -203,6 +268,9 @@ export class ClaimGuard extends DurableObject {
    * `revoked` and the snapshot is returned so the grant can withdraw itself. Otherwise the status
    * becomes `granted`, the copy is stored, and the sequence minted for that transition is returned. A
    * repeat commit of an already `granted` transaction refreshes the copy and mints nothing.
+   *
+   * An order with lines is refused only when no line is left standing. The recorded refunds come back
+   * with the commit, so the grant can withdraw a line that ended while it was in flight.
    */
   async commitGrant(
     grant: GrantCopy,
@@ -211,21 +279,45 @@ export class ClaimGuard extends DurableObject {
     await this.asTransaction()
     const status = await this.currentStatus()
     const refunds = await this.recordedRefunds()
-    if (
-      status === 'revoked' ||
-      refunds.some((facts) => revokeGate(policy, facts) === 'revoke')
-    ) {
+    const ended = grant.lines
+      ? standingLines(grant.lines, refunds).length === 0
+      : refunds.some((facts) => revokeGate(policy, facts) === 'revoke')
+    if (status === 'revoked' || ended) {
       if (status !== 'revoked') await this.transition('revoked')
       return { committed: false, snapshot: await this.snapshot() }
     }
     if (status === 'granted') {
       await this.ctx.storage.put('grant', grant)
       await this.scheduleCopyExpiry(grant)
-      return { committed: true, sequence: await this.currentSequence() }
+      return {
+        committed: true,
+        sequence: await this.currentSequence(),
+        ...(grant.lines ? { refunds } : {}),
+      }
     }
     const sequence = await this.transition('granted', { grant })
     await this.scheduleCopyExpiry(grant)
-    return { committed: true, sequence }
+    return {
+      committed: true,
+      sequence,
+      ...(grant.lines ? { refunds } : {}),
+    }
+  }
+
+  /**
+   * Take teams a refund has withdrawn off the committed copy, and return what the copy is now. Null when
+   * there is no copy: the whole purchase was revoked meanwhile, or its copy expired.
+   */
+  async dropTeams(teams: string[]): Promise<GrantCopy | null> {
+    await this.asTransaction()
+    const grant = await this.ctx.storage.get<GrantCopy>('grant')
+    if (!grant) return null
+    const left = {
+      ...grant,
+      teams: grant.teams.filter((slug) => !teams.includes(slug)),
+    }
+    await this.ctx.storage.put('grant', left)
+    return left
   }
 
   /**
@@ -298,7 +390,9 @@ export class ClaimGuard extends DurableObject {
    * A buyer's ledger has an expiry of its own, per entry (see `expireLedger`).
    */
   async alarm(): Promise<void> {
-    if (await this.isLedger()) return this.expireLedger()
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === HISTORY_BLOCKED_ROLE) return
+    if (role === LEDGER_ROLE) return this.expireLedger()
     if (await this.hasCommitted()) {
       const grant = await this.ctx.storage.get<GrantCopy>('grant')
       if (!grant) return
@@ -321,18 +415,25 @@ export class ClaimGuard extends DurableObject {
   /**
    * Record that transaction `key` (`{adapter}:{transaction_id}`) entitles `teams`. Called by a grant
    * after its entry check and before its first GitHub write. Registering a key that is already present
-   * changes nothing, so a replayed step cannot move an entry's expiry.
+   * changes nothing, so a replayed step cannot move an entry's expiry. An entry with `lines` never
+   * expires, so no alarm is set for it.
    */
-  async registerGrant(key: string, teams: string[]): Promise<void> {
+  async registerGrant(
+    key: string,
+    teams: string[],
+    lines?: OrderLine[],
+  ): Promise<void> {
     await this.asLedger()
     const entryKey = LEDGER_PREFIX + key
     if ((await this.ctx.storage.get<LedgerEntry>(entryKey)) !== undefined)
       return
     const entry: LedgerEntry = {
       teams: [...teams],
-      expires_at: Date.now() + GRANT_TTL_SEC * 1000,
+      ...(lines ? { lines } : {}),
+      expires_at: lines ? NEVER_LAPSES_AT : Date.now() + GRANT_TTL_SEC * 1000,
     }
     await this.ctx.storage.put({ role: LEDGER_ROLE, [entryKey]: entry })
+    if (lines) return
     const alarm = await this.ctx.storage.getAlarm()
     if (alarm === null || alarm > entry.expires_at)
       await this.ctx.storage.setAlarm(entry.expires_at)
@@ -342,14 +443,19 @@ export class ClaimGuard extends DurableObject {
    * Record which of its teams transaction `key`'s grant WROTE - found absent and added - as opposed to
    * found already present. Called with the grant record, after the last GitHub write. Only a team a
    * grant wrote can become a debt when that grant is revoked (see `withdrawGrant`). An absent entry is
-   * left alone, and a repeat call writes the same value.
+   * left alone, and a repeat call writes the same value. Once the grant record exists the ledger
+   * keeps ownership until the grant is withdrawn or an unsuccessful grant releases the entry.
    */
   async recordWritten(key: string, written: string[]): Promise<void> {
     await this.asLedger()
     const entryKey = LEDGER_PREFIX + key
     const entry = await this.ctx.storage.get<LedgerEntry>(entryKey)
     if (entry === undefined) return
-    await this.ctx.storage.put(entryKey, { ...entry, written: [...written] })
+    await this.ctx.storage.put(entryKey, {
+      ...entry,
+      expires_at: NEVER_LAPSES_AT,
+      written: [...written],
+    })
   }
 
   /**
@@ -380,16 +486,55 @@ export class ClaimGuard extends DurableObject {
       }
       return { entitled: [], kept: [] }
     }
-    const entitled = unionOfTeams(remaining.values())
+    const entitled = teamsOf(remaining.values())
     const kept = teams.filter((slug) => entitled.includes(slug))
-    const debts = kept.filter((slug) => removed?.written?.includes(slug))
-    for (const [otherKey, entry] of remaining) {
-      const owed = debts.filter((slug) => entry.teams.includes(slug))
-      if (owed.length === 0) continue
-      const merged = [...new Set([...(entry.owed ?? []), ...owed])]
-      await this.ctx.storage.put(otherKey, { ...entry, owed: merged })
-    }
+    await this.recordDebts(
+      kept.filter((slug) => removed?.written?.includes(slug)),
+    )
     return { entitled, kept }
+  }
+
+  /**
+   * `withdrawGrant` for an order that keeps some of its lines. Narrow transaction `key`'s entry to the
+   * lines in `standing`, and return, atomically:
+   *   - `entitled`: every team the buyer's entries entitle now, this order's standing lines among them;
+   *   - `kept`: those of `teams` (what the ended lines gave) among them;
+   *   - `owed`: debts recorded on this entry for a team none of them entitles, which must go too.
+   * Narrowing an entry already narrowed changes nothing.
+   */
+  async endLines(
+    key: string,
+    standing: string[],
+    teams: string[],
+  ): Promise<{ entitled: string[]; kept: string[]; owed: string[] }> {
+    await this.asLedger()
+    const entryKey = LEDGER_PREFIX + key
+    const entry = await this.ctx.storage.get<LedgerEntry>(entryKey)
+    if (entry?.lines) {
+      const lines = entry.lines.filter(({ id }) => standing.includes(id))
+      const left = teamsOf(lines)
+      const stillGiven = (slug: string) => left.includes(slug)
+      await this.ctx.storage.put(entryKey, {
+        ...entry,
+        lines,
+        teams: left,
+        ...(entry.written ? { written: entry.written.filter(stillGiven) } : {}),
+        ...(entry.owed ? { owed: entry.owed.filter(stillGiven) } : {}),
+      })
+    }
+    const entitled = await this.entitledTeams()
+    const kept = teams.filter((slug) => entitled.includes(slug))
+    await this.recordDebts(
+      kept.filter((slug) => entry?.written?.includes(slug)),
+    )
+    const owed = (entry?.owed ?? []).filter((slug) => !entitled.includes(slug))
+    return { entitled, kept, owed }
+  }
+
+  /** Every team the buyer's live entries entitle. Empty means the ledger holds nothing for them. */
+  async entitledTeams(): Promise<string[]> {
+    await this.asLedger()
+    return teamsOf((await this.liveEntries()).values())
   }
 
   /**
@@ -409,12 +554,13 @@ export class ClaimGuard extends DurableObject {
 
   /**
    * A grant's end WITHOUT a commit. Remove transaction `key`'s entry and return, atomically:
-   *   - `owed`: the debts recorded on it that no remaining entry backs, which the grant must withdraw;
+   *   - `owed`: the debts and newly written teams no remaining entry backs, which the grant must withdraw;
    *   - `entitled`: every team the remaining entries entitle.
-   * A second call finds no entry and owes nothing. An object never registered into is not written.
+   * Newly written teams still backed by another entry become debts on those entries.
    */
   async releaseGrant(
     key: string,
+    undo: string[] = [],
   ): Promise<{ owed: string[]; entitled: string[] }> {
     await this.asLedger()
     const entryKey = LEDGER_PREFIX + key
@@ -425,34 +571,37 @@ export class ClaimGuard extends DurableObject {
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
     }
-    const entitled = unionOfTeams(remaining.values())
-    const owed = (released?.owed ?? []).filter(
+    const entitled = teamsOf(remaining.values())
+    if (undo.length > 0 && remaining.size > 0) await this.recordDebts(undo)
+    const owed = [...new Set([...(released?.owed ?? []), ...undo])].filter(
       (slug) => !entitled.includes(slug),
     )
     return { owed, entitled }
   }
 
-  /** Drop every lapsed entry; an object left with none no longer exists. Reschedules for the next. */
+  /**
+   * Drop every lapsed entry; an object left with none no longer exists. Reschedules for the next, when
+   * an entry that can lapse is left.
+   */
   private async expireLedger(): Promise<void> {
     const now = Date.now()
     const entries = await this.ctx.storage.list<LedgerEntry>({
       prefix: LEDGER_PREFIX,
     })
-    const lapsed = [...entries]
-      .filter(([, entry]) => entry.expires_at <= now)
-      .map(([entryKey]) => entryKey)
+    const lapsed: string[] = []
+    let nextExpiry = NEVER_LAPSES_AT
+    for (const [entryKey, entry] of entries) {
+      const expiry = ledgerExpiry(entry)
+      if (expiry <= now) lapsed.push(entryKey)
+      else nextExpiry = Math.min(nextExpiry, expiry)
+    }
     if (lapsed.length === entries.size) {
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
       return
     }
     if (lapsed.length > 0) await this.ctx.storage.delete(lapsed)
-    const next = Math.min(
-      ...[...entries]
-        .filter(([entryKey]) => !lapsed.includes(entryKey))
-        .map(([, entry]) => entry.expires_at),
-    )
-    await this.ctx.storage.setAlarm(next)
+    if (nextExpiry < NEVER_LAPSES_AT) await this.ctx.storage.setAlarm(nextExpiry)
   }
 
   /** The entries that have not lapsed. A lapsed entry awaiting its alarm entitles nothing. */
@@ -461,7 +610,7 @@ export class ClaimGuard extends DurableObject {
     const entries = await this.ctx.storage.list<LedgerEntry>({
       prefix: LEDGER_PREFIX,
     })
-    return new Map([...entries].filter(([, entry]) => entry.expires_at > now))
+    return new Map([...entries].filter(([, entry]) => ledgerExpiry(entry) > now))
   }
 
   private async isLedger(): Promise<boolean> {
@@ -470,7 +619,10 @@ export class ClaimGuard extends DurableObject {
 
   /** Refuse to run a ledger method on an object that holds transaction state. */
   private async asLedger(): Promise<void> {
-    if (await this.isLedger()) return
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === LEDGER_ROLE) return
+    if (role === HISTORY_BLOCKED_ROLE)
+      throw new Error('ClaimGuard: a buyer-ledger method was called on a history guard')
     const held = await this.ctx.storage.get(TRANSACTION_KEYS)
     if (held.size > 0)
       throw new Error(
@@ -480,7 +632,10 @@ export class ClaimGuard extends DurableObject {
 
   /** Refuse to run a transaction method on a buyer's ledger. */
   private async asTransaction(): Promise<void> {
-    if (await this.isLedger())
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === HISTORY_BLOCKED_ROLE)
+      throw new Error('ClaimGuard: a transaction method was called on a history guard')
+    if (role === LEDGER_ROLE)
       throw new Error(
         'ClaimGuard: a transaction method was called on a buyer ledger',
       )
@@ -502,7 +657,8 @@ export class ClaimGuard extends DurableObject {
   }
 
   /** Has this object ever committed a grant? `granted`, or `revoked` after `granted` (sequence 2+). */
-  private async hasCommitted(): Promise<boolean> {
+  async hasCommitted(): Promise<boolean> {
+    await this.asTransaction()
     const status = await this.currentStatus()
     if (status === 'granted') return true
     return status === 'revoked' && (await this.currentSequence()) >= 2
@@ -546,12 +702,14 @@ export class ClaimGuard extends DurableObject {
     const known = refunds.some(
       (r) =>
         r.event_type === facts.event_type &&
-        r.is_full_refund === facts.is_full_refund,
+        r.is_full_refund === facts.is_full_refund &&
+        r.line === facts.line,
     )
     if (known) return
     refunds.push({
       event_type: facts.event_type,
       is_full_refund: facts.is_full_refund,
+      ...(facts.line === undefined ? {} : { line: facts.line }),
     })
     await this.ctx.storage.put('refunds', refunds)
   }
@@ -584,6 +742,15 @@ export function claimGuard(
 export function buyerLedger(env: CloudflareBindings, username: string) {
   const ns = env.CLAIM_GUARD
   return ns.get(ns.idFromName(`buyer:${username.toLowerCase()}`))
+}
+
+export function buyerHistoryGuard(
+  env: CloudflareBindings,
+  kind: 'claimed' | 'left',
+  key: string,
+) {
+  const ns = env.CLAIM_GUARD
+  return ns.get(ns.idFromName(`buyer:history:${kind}:${key.toLowerCase()}`))
 }
 
 /** A transaction's key inside a buyer's ledger. */

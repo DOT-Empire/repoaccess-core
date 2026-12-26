@@ -9,7 +9,52 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- One order can hold several products. A Stripe payment that lists them in its metadata under `lines` gives
+  every product's teams through one claim, and a refund that names one of them in its own metadata, under
+  `product`, takes back that product alone. It holds whether the refund comes before the claim, after it, or
+  while access is being given. A payment with no `lines` is granted and revoked as before. The setup guide's
+  new section, "Orders that hold several products", has the format and what each refund ends.
+  **Action if you sell such orders:** add `refund.created` and `refund.updated` to your Stripe webhook
+  endpoint. Without them a refund of one product never reaches the worker. Every other endpoint can stay as
+  it is.
+- `lineTeams`, an optional config key: the teams each product of such an order gives. A product you leave out
+  gives the team `addon-<id>`, so a new one needs no deploy.
+- `access.failed` has a new reason, `unreadable_lines`: the payment listed its products in a form the worker
+  could not read, and nothing was granted. If your event endpoint switches on `reason`, add the new value.
+- An `access.revoked` for one product of an order names only the teams that product gave and carries no
+  `sequence`, because the rest of the order still stands.
+- One claim covers later purchases. When a claim is granted, the worker remembers which GitHub account goes
+  with the checkout email, and a later purchase with that email and no username is granted to that account
+  with no claim. Your endpoint then gets `access.granted` for it with no `claim.pending` before it. If the
+  account is gone from GitHub, or a refund took the buyer out of the organization, they are asked again.
+  The worker stores the account under a SHA-256 of the email in your `ENTITLEMENTS` KV namespace, with no
+  expiry, and forgets it when the buyer leaves the organization. The setup guide's new section, "One claim
+  covers later purchases", has the two keys and how to delete them.
+
+### Changed
+
+- A sale in `claim` mode costs 15 Workflow steps and 7 KV writes, up from 13 and 5, because the worker now
+  remembers the buyer. The free-plan figure for `claim` mode moves from about 200 to about 140 sales a day. A
+  later sale to that buyer costs 9 steps and 2 writes. A refund that takes a buyer out of the organization
+  costs one step more and one KV write to record the departure. Clearing the saved claim adds one KV write
+  and one delete per email. The free plan still carries about 140 `username` sales or 105 `claim` sales
+  per day if each sale is refunded.
+- A buyer leaves the organization after a refund only when no live purchase entitles them to a team and
+  GitHub says they are in none, teams you added them to by hand included. Before, the worker looked only at
+  the teams in your `productTeamMap`, so a buyer in any other team was removed. The check is one GitHub read
+  in place of one for every configured team, so a refund costs fewer Workflow steps when you sell several
+  products. If GitHub refuses that read, the worker checks each team, and an answer it cannot read removes
+  nobody.
+- The buyer's record of an order with `lines` does not expire after 180 days, so its products keep a team
+  they share with another purchase for as long as they stand. An order without `lines` expires as before.
+
+### Fixed
+
+- A team that does not exist no longer reads as a wrong GitHub username. GitHub answers both with the same
+  404, so a sale of a product whose team was missing told the buyer their username was not found. It now ends
+  in `access.failed` with the reason `github_error`, and the buyer sees that access could not be set up.
 
 ## [3.3.1] - 2026-11-23
 
