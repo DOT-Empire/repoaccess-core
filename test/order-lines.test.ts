@@ -9,14 +9,20 @@ import {
   runInDurableObject,
 } from 'cloudflare:test'
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { createWorker } from '../src/create-worker'
-import { stripe } from '../src/adapters/stripe'
-import { executeAccessWorkflow } from '../src/workflow/workflow'
 import type { EventEnvelope } from '../src/events'
-import type { ClaimView } from '../src/claim/claim-template'
-import type { AccessWorkflowParams, RepoAccessConfig } from '../src/types'
-import { hmacHex, makeStep } from './helpers'
 import { fakeGithub } from './fixtures/github'
+import {
+  chargeRefunded,
+  CONFIG,
+  dispute,
+  orderWorker,
+  ORG,
+  paid,
+  paramsOf,
+  refund,
+  TEAMS,
+  TXN,
+} from './fixtures/order-worker'
 
 // Every order below enters through the signed Stripe webhook and the claim page, and each Workflow
 // instance the routes enqueue runs through the real engine against the pool's KV and claim guard.
@@ -34,9 +40,6 @@ afterEach(async () => {
   }
 })
 
-const ORG = 'testorg'
-const SECRET = 'whsec_test_secret'
-const TXN = 'pi_order_1'
 const DAY_MS = 24 * 60 * 60 * 1000
 
 // The site's reader is tested on these same three values.
@@ -44,173 +47,6 @@ const ONE = 'invoice-page:4900'
 const THREE = 'iagreed-plugin:9700,invoice-page:4900,sales-stack:9900'
 const BUNDLE =
   'invoice-page:2487:starter-bundle,quote-page:2487:starter-bundle,sales-stack:5026:starter-bundle'
-
-const TEAMS = [
-  'iagreed',
-  'addon-invoice-page',
-  'addon-quote-page',
-  'addon-sales-stack',
-]
-
-const CONFIG: RepoAccessConfig = {
-  githubOrg: ORG,
-  productTeamMap: {
-    stripe: {
-      prod_plugin: {
-        teams: ['iagreed'],
-        grant_mode: 'claim',
-        revoke_policy: { mode: 'auto_revoke' },
-      },
-    },
-    defaults: { teams: [], revoke_policy: { mode: 'log_only' } },
-  },
-  lineTeams: { 'iagreed-plugin': ['iagreed'] },
-}
-
-const event = (type: string, object: Record<string, unknown>) =>
-  JSON.stringify({ type, data: { object } })
-
-const paid = (metadata: Record<string, string>, txn = TXN) =>
-  event('payment_intent.succeeded', {
-    id: txn,
-    object: 'payment_intent',
-    status: 'succeeded',
-    metadata: { email: 'buyer@example.com', ...metadata },
-  })
-
-const refund = (
-  product: string | null,
-  { type = 'refund.created', status = 'succeeded', txn = TXN } = {},
-) =>
-  event(type, {
-    id: 're_1',
-    object: 'refund',
-    status,
-    payment_intent: txn,
-    metadata: product === null ? {} : { product },
-  })
-
-const chargeRefunded = (amount_refunded: number, txn = TXN) =>
-  event('charge.refunded', {
-    payment_intent: txn,
-    amount: 24500,
-    amount_refunded,
-  })
-
-const dispute = event('charge.dispute.created', { payment_intent: TXN })
-
-/** The deployed worker as Stripe and one buyer meet it. */
-function orderWorker(config: RepoAccessConfig = CONFIG) {
-  const queued: { id: string; params: AccessWorkflowParams }[] = []
-  const seen = new Set<string>()
-  const events: EventEnvelope[] = []
-  const views: ClaimView[] = []
-  const env = {
-    ...testEnv,
-    GITHUB_TOKEN: 'test_token',
-    STRIPE_WEBHOOK_SECRET: SECRET,
-    ACCESS_WORKFLOW: {
-      // The platform drops an instance whose id it has already run.
-      createBatch: async (batch: typeof queued) => {
-        for (const instance of batch) {
-          if (seen.has(instance.id)) continue
-          seen.add(instance.id)
-          queued.push(instance)
-        }
-        return []
-      },
-    },
-  } as unknown as CloudflareBindings
-  const app = createWorker({
-    adapters: [stripe],
-    config,
-    claimTemplate: ({ view }) => {
-      views.push(view)
-      return '<p>view</p>' as unknown as ReturnType<
-        NonNullable<Parameters<typeof createWorker>[0]['claimTemplate']>
-      >
-    },
-  })
-
-  const execute = (params: AccessWorkflowParams) =>
-    executeAccessWorkflow(
-      makeStep().step,
-      env,
-      config,
-      params,
-      (e) => void events.push(e),
-    )
-
-  async function deliver(raw: string): Promise<number> {
-    const t = Math.floor(Date.now() / 1000)
-    const v1 = await hmacHex('SHA-256', SECRET, `${t}.${raw}`)
-    const res = await app.request(
-      '/wh/stripe/path',
-      {
-        method: 'POST',
-        body: raw,
-        headers: { 'stripe-signature': `t=${t},v1=${v1}` },
-      },
-      env,
-    )
-    return res.status
-  }
-
-  async function run() {
-    while (queued.length > 0) await execute(queued.shift()!.params)
-  }
-
-  /** Deliver each event and let its instance finish before the next. */
-  async function stripeSends(...raws: string[]) {
-    for (const raw of raws) {
-      expect(await deliver(raw)).toBe(200)
-      await run()
-    }
-  }
-
-  async function openLink(txn = TXN) {
-    const res = await app.request(`/claim/by-txn/stripe/${txn}`, {}, env)
-    return {
-      claim: res.headers.get('location'),
-      view: res.status === 200 ? views.at(-1) : undefined,
-    }
-  }
-
-  async function submitClaim(txn = TXN, login = 'octocat') {
-    const { claim } = await openLink(txn)
-    expect(claim).not.toBeNull()
-    const res = await app.request(
-      claim!,
-      {
-        method: 'POST',
-        body: `github_username=${login}&confirmed=1`,
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      },
-      env,
-    )
-    expect(res.status).toBe(303)
-  }
-
-  /** Pay for `metadata`, claim it as `octocat` and let the grant finish. */
-  async function buys(metadata: Record<string, string>, txn = TXN) {
-    await stripeSends(paid(metadata, txn))
-    await submitClaim(txn)
-    await run()
-  }
-
-  return {
-    env,
-    events,
-    queued,
-    deliver,
-    run,
-    execute,
-    stripeSends,
-    openLink,
-    submitClaim,
-    buys,
-  }
-}
 
 const typesOf = (events: EventEnvelope[]) => events.map((e) => e.event_type)
 const removals = (calls: string[]) =>
@@ -404,13 +240,7 @@ describe('a refund that names a product', () => {
         onPut: async (slug) => {
           if (landed || slug !== landsOn) return
           landed = true
-          await worker.execute({
-            adapter: 'stripe',
-            event: stripe.parse({
-              bodyText: refund('invoice-page'),
-              headers: new Headers(),
-            })!,
-          })
+          await worker.execute(paramsOf(refund('invoice-page')))
         },
       })
       const worker = orderWorker()

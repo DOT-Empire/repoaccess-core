@@ -140,8 +140,8 @@ export const production: RepoAccessConfig = base
 - `githubOrg` is your org slug (the `github.com/orgs/<slug>` value).
 - Map each Stripe **product id** (you get it in Step 4) to the team(s) that carry the repo.
 - `grant_mode`: **`username`** (the buyer types their GitHub handle at checkout; auto-falls back to a
-  claim link if the handle is missing, malformed, or does not exist) or **`claim`** (always send a
-  one-time claim link).
+  claim link if the handle is missing, malformed, or does not exist) or **`claim`** (send a
+  one-time claim link, which a buyer needs only for their first purchase).
 - `revoke_policy`: `{ mode: 'auto_revoke' }` to remove access on refund/chargeback, or
   `{ mode: 'log_only' }` to only log. Keep `defaults` neutral so an unmapped product grants nothing.
 
@@ -317,7 +317,7 @@ signature, and the deploy.
 
 ## 7. Deliver the claim link automatically (the post-payment redirect)
 
-In `claim` mode every buyer needs the one-time claim link, and in `username` mode a buyer whose handle
+In `claim` mode every new buyer needs the one-time claim link, and in `username` mode a buyer whose handle
 matches no GitHub account falls back to one (Step 6, flow 3). Rather than make them dig it out of a dashboard, send
 them straight there: point your Stripe checkout's post-payment redirect at the worker, which resolves the
 buyer's transaction to their claim page.

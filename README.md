@@ -1,5 +1,5 @@
 <!-- Modified by DOT-Empire on 2026-12-21: the Stripe adapter's event list names payment_intent.succeeded. -->
-<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, and who leaves the organization. -->
+<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, who leaves the organization, and one claim for later purchases. -->
 
 # RepoAccess by EdgeKits
 
@@ -60,8 +60,8 @@ checkout, your margins, and your region.
 1. Your provider fires a webhook to your worker on a sale (and on refunds or chargebacks).
 2. The worker **verifies** the signature, **normalizes** the event, and runs a durable **Workflow**.
 3. The buyer lands in the GitHub team that carries your repo. By default they open a one-time **claim
-   link** and enter their GitHub username; if your checkout already collected the username, they're
-   added directly.
+   link** and enter their GitHub username, once: later purchases with the same email are added to that
+   account directly. If your checkout already collected the username, there is no claim at all.
 4. On a refund or chargeback (within a 180-day window), access is **revoked** and any pending invite is
    cancelled.
 

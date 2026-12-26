@@ -33,8 +33,8 @@ import type {
 // source is a second reading of the same code by the same reader, so it fails exactly where the reading
 // fails.
 //
-// So the table is now asserted against a RUN. This file drives the real engine over the four journeys
-// the table's three rows describe, counting the steps the Workflow takes and the KV writes and deletes
+// So the table is now asserted against a RUN. This file drives the real engine over the journeys
+// the table's rows describe, counting the steps the Workflow takes and the KV writes and deletes
 // it makes, and compares the totals with the numbers PARSED OUT OF THE GUIDE. Neither side is a literal
 // here, which is the whole point: the test reddens when either one moves alone. An engine change that
 // adds a step fails until the row is updated; a doc edit that mistypes a figure fails against the run.
@@ -45,15 +45,16 @@ import type {
 
 // --- the published table ---------------------------------------------------------------------------
 //
-// The parse is deliberately NARROW AND LITERAL: three exact row labels, and the cells positionally. It
+// The parse is deliberately NARROW AND LITERAL: exact row labels, and the cells positionally. It
 // is not a markdown parser and must not become one. The guide is a document the curator rewrites, so a
 // test that understood its structure would break on ordinary prose edits and teach everyone to ignore
-// it; a test that can only find three labelled rows either finds them or says plainly that it could
+// it; a test that can only find labelled rows either finds them or says plainly that it could
 // not. Column padding is prettier's and varies with the widest cell, so every cell is trimmed.
 
 const ROW_LABELS = {
   username: 'Sale in `username` mode (the handle arrived with the payment)',
   claim: 'Sale in `claim` mode (the buyer enters their handle)',
+  returning: 'Later sale to a buyer who claimed before',
   revoke: 'Refund, chargeback or ended access, access revoked',
   oneProduct: 'Refund that names one product in an order of several',
 } as const
@@ -366,6 +367,32 @@ describe('the published cost table matches a measured run', () => {
     expect(
       m.deletes.length,
       `${mismatch('claim', 'KV deletes', published.deletes)}\ndeletes: ${m.deletes.join(', ')}`,
+    ).toBe(published.deletes)
+  })
+
+  it('a later sale to a buyer who claimed before', async () => {
+    const published = publishedRow(ROW_LABELS.returning)
+    fakeGithub(false, 'buyer-returning')
+    await run(meter(), {
+      adapter: 'stripe',
+      event: { ...sale('pi_b1', 'buyer-returning'), lines: ['my-add-on'] },
+      from_claim: true,
+    })
+
+    const m = meter()
+    await run(m, { adapter: 'stripe', event: sale('pi_b2', null, 'cs_b2') })
+
+    expect(
+      m.steps.length,
+      `${mismatch('returning buyer', 'Workflow steps', Number(published.steps))}\nsteps: ${m.steps.join(', ')}`,
+    ).toBe(Number(published.steps))
+    expect(
+      m.writes.length,
+      `${mismatch('returning buyer', 'KV writes', published.writes)}\nwrites: ${m.writes.join(', ')}`,
+    ).toBe(published.writes)
+    expect(
+      m.deletes.length,
+      `${mismatch('returning buyer', 'KV deletes', published.deletes)}\ndeletes: ${m.deletes.join(', ')}`,
     ).toBe(published.deletes)
   })
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: the login that claimed with an email is kept under two keys.
 
 // Centralized ENTITLEMENTS key builders + TTL. Shared by the grant/revoke workflow and
 // the claim flow so the wire formats can never drift apart.
@@ -58,3 +59,17 @@ export const claimSubmittedKey = (adapter: string, txn: string) =>
  */
 export const sessionTxnKey = (adapter: string, id: string) =>
   `session_txn:${adapter}:${id}`
+
+/**
+ * The GitHub login that claimed with an email, under the hex SHA-256 of the trimmed lower-case address.
+ * It never expires. These two keys live in KV and are not the buyer's ledger, which is a `CLAIM_GUARD`
+ * object named `buyer:{login}`.
+ */
+export const buyerLoginKey = (emailHash: string) => `buyer_login:${emailHash}`
+
+/** The same fact from the login's side, so every email that led to a login can be found. Value `1`. */
+export const buyerOfKey = (login: string, emailHash: string) =>
+  `${buyerOfPrefix(login)}${emailHash}`
+
+export const buyerOfPrefix = (login: string) =>
+  `buyer_of:${login.toLowerCase()}:`

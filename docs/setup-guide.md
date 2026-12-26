@@ -1,5 +1,5 @@
 <!-- Modified by DOT-Empire on 2026-12-21: the Stripe event list names payment_intent.succeeded. -->
-<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, and who leaves the organization. -->
+<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, who leaves the organization, and one claim for later purchases. -->
 
 # Deliver GitHub repo access on payment - setup guide
 
@@ -39,21 +39,24 @@ Two of Cloudflare's free-plan limits are the ones that bind here: **1,000 KV wri
 | What happens                                                  | Workflow steps | KV writes | KV deletes |
 | ------------------------------------------------------------- | -------------- | --------- | ---------- |
 | Sale in `username` mode (the handle arrived with the payment) | 8              | 2         | 0          |
-| Sale in `claim` mode (the buyer enters their handle)          | 13             | 5         | 2          |
-| Refund, chargeback or ended access, access revoked            | 11 to 12       | 0         | 1          |
+| Sale in `claim` mode (the buyer enters their handle)          | 15             | 7         | 2          |
+| Later sale to a buyer who claimed before                      | 9              | 2         | 0          |
+| Refund, chargeback or ended access, access revoked            | 12 to 13       | 0         | 1          |
 | Refund that names one product in an order of several          | 12 to 15       | 1         | 0          |
 
 Those figures are for the Stripe adapter, one team per product, and a buyer who is not already a
 member. One step and one write of each sale is the alias that lets your `success_url` redirect resolve
 to the purchase; an adapter whose redirect already carries the transaction id does not pay it. One of the
-`claim` mode writes is made by the claim page itself when the buyer submits, not by the Workflow. Each team
-past the first adds two steps to a sale and one to its refund.
+`claim` mode writes is made by the claim page itself when the buyer submits, not by the Workflow, and two
+more are how the worker [remembers the buyer](#one-claim-covers-later-purchases). Each team past the first
+adds two steps to a sale and one to its refund.
 
-A revoke costs 12 steps while the buyer's invitation is still pending and 11 once it is accepted, and one
+A revoke costs 13 steps while the buyer's invitation is still pending and 12 once it is accepted, and one
 more step plus one call per team when it re-issues an invitation for teams another purchase entitles. The
 last thing it does before removing anyone from the organization is ask GitHub, in one step, whether they are
 still in any team. If GitHub refuses your token that read, the worker lists your teams and checks each one
-instead, which costs one step for every 100 teams you have and one for every team it checks.
+instead, which costs one step for every 100 teams you have and one for every team it checks. A buyer who
+leaves the organization is then forgotten, which adds two KV deletes for each email they claimed with.
 
 The last row counts both events Stripe sends for such a refund: the refund itself, which names the product,
 and a `charge.refunded` beside it, which names nothing and changes nothing. It is the lower figure once the
@@ -63,8 +66,8 @@ inviting them again for the products they keep.
 Divide the limits by the table and the free plan carries roughly:
 
 - **about 375 sales a day** in `username` mode,
-- **about 200 a day** in `claim` mode,
-- **about 150 a day** even if every single sale is refunded.
+- **about 140 a day** in `claim` mode, and about 330 to buyers who claimed before,
+- **about 140 a day** in `username` mode and **105** in `claim` mode even if every single sale is refunded.
 
 Which limit binds first changes with the mode: `username` runs out of steps first, `claim` runs out of
 writes first.
@@ -631,16 +634,17 @@ two `grant_mode`s:
 - **After checkout (`claim` mode).** Collect nothing at checkout. The buyer receives a one-time claim
   link after paying and enters their username on the claim page. Use this if you can't (or don't want
   to) add a checkout field. `username` mode automatically falls back to `claim` when the username is
-  missing, malformed or matches no GitHub account.
+  missing, malformed or matches no GitHub account. A buyer claims once: see
+  [One claim covers later purchases](#one-claim-covers-later-purchases).
 
 > **Where a purchase has a pending claim, treat its transaction id as a delivery credential - even
 > though your provider doesn't.** The post-checkout redirect hands the worker a transaction (or checkout
 > session) id and the worker answers with that purchase's state. **If that purchase is waiting on a
 > claim, the answer is its claim page**, so anyone holding the id can enter a GitHub username there
-> until it is claimed or expires. That covers every `claim`-mode purchase, and any `username`-mode
-> purchase whose handle was missing, malformed or matched no GitHub account, so the worker fell back to
-> a claim. A `username`-mode purchase that granted directly has no claim to reach - the id answers with
-> a neutral "access is set up" page and nothing else. Your provider treats that id as an ordinary
+> until it is claimed or expires. That covers every `claim`-mode purchase by a buyer who has not claimed
+> before, and any `username`-mode purchase whose handle was missing, malformed or matched no GitHub account,
+> so the worker fell back to a claim. A purchase that granted directly has no claim to reach - the id answers
+> with an "access is set up" page that names the GitHub account and nothing else. Your provider treats that id as an ordinary
 > reference and puts it in dashboards, receipts and logs, so wherever a claim may be pending, keep it
 > out of shared channels: don't paste one into a group chat, a public ticket or a screenshot.
 
@@ -651,6 +655,48 @@ matches someone else's account invites that person, so ask buyers to check it;
 [the troubleshooting section below](#a-buyer-says-they-didnt-get-access) says what to do if it happens.
 There's deliberately **no "Login with GitHub"** step - the invite-acceptance is the
 ownership check, and the worker never phones home.
+
+### One claim covers later purchases
+
+When a claim is granted, the worker remembers which GitHub account goes with the checkout email. A later
+purchase with that email and no username, of any product, is granted to that account at once, and its claim
+link opens on the page that says access is set up. Upper and lower case in the email make no difference.
+
+The buyer is asked again when:
+
+- they check out with another email,
+- the account no longer exists on GitHub. A renamed account counts as gone, unless somebody else has taken
+  the old name, and then that person is invited,
+- a refund took them out of the organization, which makes the worker forget the account and every email that
+  led to it,
+- they buy within about a minute of their first claim, because the store can take that long to show it. A
+  purchase already waiting on a claim of its own keeps waiting too.
+
+A username that arrives with the payment always wins, and is not remembered.
+
+**What is stored.** Two entries in your `ENTITLEMENTS` KV namespace for each email, and neither expires:
+
+| Key                                        | Value               |
+| ------------------------------------------ | ------------------- |
+| `buyer_login:<hash>`                       | The GitHub username |
+| `buyer_of:<username in lower case>:<hash>` | `1`                 |
+
+`<hash>` is the SHA-256 of the email, trimmed and in lower case. The address itself is never in these
+entries, but anyone who can read your KV and already knows an address can hash it and look it up, so treat
+them as personal data.
+
+**To make the worker ask one buyer again**, because they changed GitHub account or asked you to erase their
+data, delete both entries. Add `--env production` for the production worker:
+
+```
+npx wrangler kv key delete "buyer_login:<hash>" --binding ENTITLEMENTS --remote
+npx wrangler kv key delete "buyer_of:<username in lower case>:<hash>" --binding ENTITLEMENTS --remote
+```
+
+> **The email is not checked, so it decides who gets the access.** Whoever pays with an address that claimed
+> before is buying for the account that claimed with it, and their claim link names that account. If a buyer
+> says their purchase went to an account that is not theirs, someone claimed with their address first, often
+> through a typo. Delete the two entries and add the buyer by hand.
 
 ## Step 6 - Secrets
 
@@ -775,7 +821,9 @@ with it.
 > **Already accepted:** remove that account from the product team, then from the organization if that
 > team was the only thing they held - the same reconciliation the worker does, and the same caveat
 > applies, so leave the org membership alone if they legitimately bought something else. Then invite
-> the buyer.
+> the buyer. **If the wrong handle was entered on the claim page,** the worker also remembers it for the
+> buyer's next purchase, so delete its two entries as
+> [One claim covers later purchases](#one-claim-covers-later-purchases) shows.
 >
 > **What bounds this:** the worker only ever grants against a signature-verified paid event. So the
 > worst a wrong handle can cost you is a purchase delivered to the wrong account - never access

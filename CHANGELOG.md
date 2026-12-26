@@ -25,9 +25,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   could not read, and nothing was granted. If your event endpoint switches on `reason`, add the new value.
 - An `access.revoked` for one product of an order names only the teams that product gave and carries no
   `sequence`, because the rest of the order still stands.
+- One claim covers later purchases. When a claim is granted, the worker remembers which GitHub account goes
+  with the checkout email, and a later purchase with that email and no username is granted to that account
+  with no claim. Your endpoint then gets `access.granted` for it with no `claim.pending` before it. If the
+  account is gone from GitHub, or a refund took the buyer out of the organization, they are asked again.
+  The worker stores the account under a SHA-256 of the email in your `ENTITLEMENTS` KV namespace, with no
+  expiry, and forgets it when the buyer leaves the organization. The setup guide's new section, "One claim
+  covers later purchases", has the two keys and how to delete them.
 
 ### Changed
 
+- A sale in `claim` mode costs 15 Workflow steps and 7 KV writes, up from 13 and 5, because the worker now
+  remembers the buyer. The free-plan figure for `claim` mode moves from about 200 to about 140 sales a day. A
+  later sale to that buyer costs 9 steps and 2 writes. A refund that takes a buyer out of the organization
+  costs one step more.
 - A buyer leaves the organization after a refund only when no live purchase entitles them to a team and
   GitHub says they are in none, teams you added them to by hand included. Before, the worker looked only at
   the teams in your `productTeamMap`, so a buyer in any other team was removed. The check is one GitHub read

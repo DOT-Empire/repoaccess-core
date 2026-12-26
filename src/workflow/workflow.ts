@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-26: an order of several products is granted and refunded line by
-// line, a buyer leaves the organization only when GitHub names no team they are in, and a missing team is
-// never blamed on the username.
+// line, a buyer leaves the organization only when GitHub names no team they are in, a missing team is
+// never blamed on the username, and one claim covers later purchases from the same email.
 
 import {
   WorkflowEntrypoint,
@@ -76,6 +76,11 @@ import {
   type GuardSnapshot,
   type RefundFacts,
 } from '../claim/claim-guard'
+import {
+  forgetLogin,
+  recallLogin,
+  rememberLogin,
+} from '../claim/remembered-login'
 
 const KV_MIN_TTL_SEC = 60 // Cloudflare KV floor for expirationTtl
 
@@ -362,6 +367,72 @@ async function writeSessionAlias(
   })
 }
 
+/** The login a buyer claimed with before, for a purchase that names an email and no username. */
+async function rememberedLogin(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  adapter: string,
+  event: NormalizedEvent,
+): Promise<string | null> {
+  if (event.github_username || !event.buyer_email) return null
+  return step.do(`buyer-login-read:${adapter}:${event.transaction_id}`, () =>
+    recallLogin(env, event.buyer_email),
+  )
+}
+
+/**
+ * Keep the login of a granted claim for the buyer's later purchases. A refund running beside this grant
+ * may already have taken the login out of the organization and found nothing to forget, so nothing is
+ * kept for a login its ledger no longer names. Failing here costs the buyer a second claim later, so it
+ * never fails the grant.
+ */
+async function rememberClaimedLogin(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  adapter: string,
+  event: NormalizedEvent,
+  username: string,
+): Promise<void> {
+  if (!event.buyer_email) return
+  try {
+    await step.do(
+      `buyer-login-write:${adapter}:${event.transaction_id}`,
+      async () => {
+        const entitled = await buyerLedger(env, username).entitledTeams()
+        if (entitled.length === 0) return false
+        await rememberLogin(env, event.buyer_email, username)
+        return true
+      },
+    )
+  } catch (err) {
+    log('warn', 'claimed login not remembered, the next purchase will ask', {
+      transaction_id: event.transaction_id,
+      error: String(err),
+    })
+  }
+}
+
+/** Forget a login that is out of the organization or gone from GitHub. Never fails its caller. */
+async function forgetClaimedLogin(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  event: NormalizedEvent,
+  username: string,
+  labelPrefix: string,
+): Promise<void> {
+  try {
+    await step.do(`${labelPrefix}buyer-login-forget:${username}`, async () => {
+      await forgetLogin(env, username)
+      return true
+    })
+  } catch (err) {
+    log('warn', 'claimed login not forgotten, a later purchase may use it', {
+      transaction_id: event.transaction_id,
+      error: String(err),
+    })
+  }
+}
+
 async function runGrant(
   step: WorkflowStep,
   env: CloudflareBindings,
@@ -374,6 +445,8 @@ async function runGrant(
   fromClaim: boolean,
   // Every line of an order of several products. Unset for an order sold by `product_id`.
   lines: OrderLine[] | undefined,
+  // The username is the one an earlier claim left, and the buyer typed nothing for this purchase.
+  fromMemory: boolean,
 ): Promise<void> {
   const username = event.github_username
   const policy = config.revoke_policy ?? { mode: 'log_only' }
@@ -596,6 +669,9 @@ async function runGrant(
         // grant back to a claim AND stamp last_error on the new claim record so the claim form EXPLAINS
         // the re-ask ("we could not find <handle>") instead of silently re-prompting. The by-txn resolver
         // 302s to this claim, so the buyer lands on the form with the reason shown.
+        // A remembered login is forgotten instead, before anyone else can register the name, and the
+        // form explains nothing: there is no typing of theirs to correct.
+        if (fromMemory) await forgetClaimedLogin(step, env, event, username, '')
         await runClaimFallback(
           step,
           env,
@@ -606,8 +682,12 @@ async function runGrant(
           teams,
           lines,
           sink,
-          'username not found, falling back to claim',
-          `We could not find the GitHub user "${username}". Check it and re-enter.`,
+          fromMemory
+            ? 'remembered username not found, falling back to claim'
+            : 'username not found, falling back to claim',
+          fromMemory
+            ? undefined
+            : `We could not find the GitHub user "${username}". Check it and re-enter.`,
         )
         await settleUncommittedGrant(
           step,
@@ -732,6 +812,7 @@ async function runGrant(
       await clearSubmittedMarker(step, env, adapter, event.transaction_id)
     return
   }
+  if (fromClaim) await rememberClaimedLogin(step, env, adapter, event, username)
 
   const stillStanding = lines && standingLines(lines, commit.refunds ?? [])
   const announcedTeams = stillStanding
@@ -787,8 +868,8 @@ async function runClaimFallback(
   reason: string,
   // Set whenever the buyer TYPED a handle that can't grant (MALFORMED format, or valid-format but
   // NONEXISTENT on GitHub): recorded on the fresh claim record so the claim form explains WHY the
-  // buyer is being asked again. Omitted only for the no-handle fallback (nothing typed to
-  // correct-explain).
+  // buyer is being asked again. Omitted when the buyer typed nothing: a payment with no handle, and a
+  // login remembered from an earlier claim that GitHub no longer holds.
   lastError?: string,
 ): Promise<void> {
   log('info', 'grant → claim fallback', {
@@ -2127,8 +2208,11 @@ async function removeMemberships(
     async (e) =>
       (await buyerLedger(e, username).entitledTeams()).length > 0 ? true : null,
   )
-  if (!isSkipped(orgDel) && isDegradedToken(orgDel))
-    await abort(`org-del`, orgDel.status)
+  if (isSkipped(orgDel)) return
+  if (isDegradedToken(orgDel)) await abort(`org-del`, orgDel.status)
+  // 204: taken out. 404: was not in, as when an invitation never accepted was cancelled above.
+  if (orgDel.status === 204 || orgDel.status === 404)
+    await forgetClaimedLogin(step, env, event, username, p)
 }
 
 /**
@@ -2547,6 +2631,10 @@ export async function executeAccessWorkflow(
 
   try {
     if (event.event_type === 'payment_success') {
+      // Put on the event itself, so whatever ends this grant, the catch below included, settles the
+      // ledger of the login it was given to.
+      const recalled = await rememberedLogin(step, env, adapter, event)
+      if (recalled !== null) event = { ...event, github_username: recalled }
       await runGrant(
         step,
         env,
@@ -2558,6 +2646,7 @@ export async function executeAccessWorkflow(
         sink,
         Boolean(params.from_claim),
         lines,
+        recalled !== null,
       )
     } else {
       // runRevoke resolves its own product config from the grant record's product_id - the event's
