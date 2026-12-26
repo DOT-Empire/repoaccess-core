@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-26: an order of several products is granted and refunded line by
 // line, a buyer leaves the organization only when GitHub names no team they are in, a missing team is
-// never blamed on the username, and one claim covers later purchases from the same email.
+// never blamed on the username, and one claim covers the waiting orders and later purchases of its email.
 
 import {
   WorkflowEntrypoint,
@@ -78,10 +78,18 @@ import {
   type RefundFacts,
 } from '../claim/claim-guard'
 import {
+  emailHash,
   forgetLogin,
   recallLogin,
   rememberLogin,
 } from '../claim/remembered-login'
+import { submitWaitingClaim } from '../claim/claim'
+import {
+  clearWaiting,
+  listWaiting,
+  markWaiting,
+  type WaitingOrder,
+} from '../claim/waiting-orders'
 
 const KV_MIN_TTL_SEC = 60 // Cloudflare KV floor for expirationTtl
 
@@ -400,7 +408,7 @@ async function readRememberedLogin(
  * Keep the login of a granted claim for the buyer's later purchases. A refund running beside this grant
  * may already have taken the login out of the organization and found nothing to forget, so nothing is
  * kept for a login its ledger no longer names. Failing here costs the buyer a second claim later, so it
- * never fails the grant.
+ * never fails the grant. Resolves to whether the login was kept.
  */
 async function rememberClaimedLogin(
   step: WorkflowStep,
@@ -408,10 +416,10 @@ async function rememberClaimedLogin(
   adapter: string,
   event: NormalizedEvent,
   username: string,
-): Promise<void> {
-  if (!event.buyer_email) return
+): Promise<boolean> {
+  if (!event.buyer_email) return false
   try {
-    await step.do(
+    return await step.do(
       `buyer-login-write:${adapter}:${event.transaction_id}`,
       () => rememberLogin(env, event.buyer_email, username, async () =>
         (await buyerLedger(env, username).entitledTeams()).length > 0,
@@ -422,6 +430,58 @@ async function rememberClaimedLogin(
       transaction_id: event.transaction_id,
       error: String(err),
     })
+    return false
+  }
+}
+
+/**
+ * Give the login of a granted claim every other order still waiting on a claim under the same email, by
+ * submitting each one's claim the way the buyer would. Each then runs as its own instance, with its own
+ * check for a refund. An order this cannot see or start keeps its claim, and its link does the same.
+ *
+ * NOTHING HERE MAY THROW: the grant is announced by now, and the workflow's terminal catch would report it
+ * as failed.
+ */
+async function giveWaitingOrders(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  adapter: string,
+  event: NormalizedEvent,
+  username: string,
+): Promise<void> {
+  const own = event.transaction_id
+  let waiting: WaitingOrder[]
+  try {
+    const hash = await emailHash(event.buyer_email)
+    if (hash === null) return
+    waiting = JSON.parse(
+      await step.do(`waiting-list:${adapter}:${own}`, async () =>
+        JSON.stringify(await listWaiting(env, hash)),
+      ),
+    ) as WaitingOrder[]
+  } catch (err) {
+    log('warn', 'waiting orders could not be listed, their links still work', {
+      transaction_id: own,
+      error: String(err),
+    })
+    return
+  }
+  for (const order of waiting) {
+    // The store can still list the claim this grant has just closed.
+    if (order.adapter === adapter && order.txn === own) continue
+    try {
+      await step.do(`waiting-start:${order.adapter}:${order.txn}`, async () => {
+        const token = await env.ENTITLEMENTS.get(
+          claimIndexKey(order.adapter, order.txn),
+        )
+        return token !== null && (await submitWaitingClaim(env, token, username))
+      })
+    } catch (err) {
+      log('warn', 'waiting order could not be started, its link still works', {
+        transaction_id: order.txn,
+        error: String(err),
+      })
+    }
   }
 }
 
@@ -851,7 +911,9 @@ async function runGrant(
       await clearSubmittedMarker(step, env, adapter, event.transaction_id)
     return
   }
-  if (fromClaim) await rememberClaimedLogin(step, env, adapter, event, username)
+  const remembered =
+    fromClaim &&
+    (await rememberClaimedLogin(step, env, adapter, event, username))
 
   const stillStanding = lines && standingLines(lines, commit.refunds ?? [])
   const announcedTeams = stillStanding
@@ -892,6 +954,10 @@ async function runGrant(
       stillStanding,
       'refund',
     )
+
+  // Last, so nothing about another order delays this one. A login that was not kept has already lost its
+  // place in the organization, and the buyer is asked again.
+  if (remembered) await giveWaitingOrders(step, env, adapter, event, username)
 }
 
 async function runClaimFallback(
@@ -940,6 +1006,8 @@ async function runClaimFallback(
         ...(origin ? { origin } : {}),
         ...(lastError ? { last_error: lastError } : {}),
       })
+      // Before the claim, so a write that fails and is retried leaves no claim nobody can find.
+      await markWaiting(env, event.buyer_email, adapter, event.transaction_id)
       await env.ENTITLEMENTS.put(claimKey(t), pending, {
         expirationTtl: CLAIM_TTL_SEC,
       })
@@ -1353,13 +1421,29 @@ async function consumeClaim(
   txn: string,
 ): Promise<void> {
   await step.do(`claim-consume:${adapter}:${txn}`, async () => {
-    const token = await env.ENTITLEMENTS.get(claimIndexKey(adapter, txn))
-    if (token) {
-      await env.ENTITLEMENTS.delete(claimKey(token))
-      await env.ENTITLEMENTS.delete(claimIndexKey(adapter, txn))
-    }
+    await deletePendingClaim(env, adapter, txn)
     return true
   })
+}
+
+/**
+ * Delete a transaction's pending claim, if it has one, with the entries that lead to it. The claim record
+ * is what names the email, a refund's event often does not, so the waiting entry goes before it.
+ */
+async function deletePendingClaim(
+  env: CloudflareBindings,
+  adapter: string,
+  txn: string,
+): Promise<void> {
+  const token = await env.ENTITLEMENTS.get(claimIndexKey(adapter, txn))
+  if (!token) return
+  const claim = await env.ENTITLEMENTS.get<{ buyer_email?: string | null }>(
+    claimKey(token),
+    'json',
+  )
+  await clearWaiting(env, claim?.buyer_email ?? null, adapter, txn)
+  await env.ENTITLEMENTS.delete(claimKey(token))
+  await env.ENTITLEMENTS.delete(claimIndexKey(adapter, txn))
 }
 
 /**
@@ -1875,15 +1959,7 @@ async function withdrawAccess(
 
   // Clean up KV: pending claim (if any) + the grant record.
   await step.do(`cleanup:${adapter}:${event.transaction_id}`, async () => {
-    const token = await env.ENTITLEMENTS.get(
-      claimIndexKey(adapter, event.transaction_id),
-    )
-    if (token) {
-      await env.ENTITLEMENTS.delete(claimKey(token))
-      await env.ENTITLEMENTS.delete(
-        claimIndexKey(adapter, event.transaction_id),
-      )
-    }
+    await deletePendingClaim(env, adapter, event.transaction_id)
     await env.ENTITLEMENTS.delete(grantKey(adapter, event.transaction_id))
     return true
   })
@@ -2736,11 +2812,18 @@ export async function executeAccessWorkflow(
       // A claim-originated grant that died on a transient/unexpected error must release its
       // single-flight lock so the buyer can resubmit (the token was retained) - /claim/by-txn 302s to
       // that retained claim, so no fail marker. Clear the completing marker too, so by-txn drops back to
-      // the claim form for the resubmit instead of polling until the marker TTL-expires. A NON-claim
-      // grant (rate-limit / 5xx exhausted, or an unexpected throw) leaves no claim and no grant record,
-      // so mark it failed → /claim/by-txn shows `failed` rather than perpetual `pending`.
+      // the claim form, with the reason on it, instead of polling until the marker TTL-expires. A
+      // NON-claim grant (rate-limit / 5xx exhausted, or an unexpected throw) leaves no claim and no grant
+      // record, so mark it failed → /claim/by-txn shows `failed` rather than perpetual `pending`.
       if (params.from_claim) {
         await clearSubmittedMarker(step, env, adapter, event.transaction_id)
+        await recordClaimError(
+          step,
+          env,
+          adapter,
+          event.transaction_id,
+          `We could not finish adding "${event.github_username}" on GitHub. Contact support to get your access.`,
+        )
         await guardRelease(step, env, adapter, event.transaction_id)
       } else {
         await writeFailMarker(

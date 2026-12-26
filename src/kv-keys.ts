@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
-// Modified by DOT-Empire on 2026-12-26: the login that claimed with an email is kept under two keys.
+// Modified by DOT-Empire on 2026-12-26: the login that claimed with an email is kept under two keys, and
+// a pending claim is listed under its email.
 
 // Centralized ENTITLEMENTS key builders + TTL. Shared by the grant/revoke workflow and
 // the claim flow so the wire formats can never drift apart.
@@ -32,6 +33,15 @@ export const claimKey = (token: string) => `claim:${token}`
 /** Reverse index so revoke can find a still-pending claim by transaction (KV can't query by value). */
 export const claimIndexKey = (adapter: string, txn: string) =>
   `claim_txn:${adapter}:${txn}`
+
+/**
+ * A pending claim, found by the hex SHA-256 of its buyer's trimmed lower-case email. Written with the
+ * claim, for as long, and removed with it. Value `1`.
+ */
+export const waitingKey = (emailHash: string, adapter: string, txn: string) =>
+  `${waitingPrefix(emailHash)}${adapter}:${txn}`
+
+export const waitingPrefix = (emailHash: string) => `waiting:${emailHash}:`
 
 /**
  * Terminal grant-failure marker, keyed by transaction so /claim/by-txn can show a `failed` state for a

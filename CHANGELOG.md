@@ -32,15 +32,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
   The worker stores the account under a SHA-256 of the email in your `ENTITLEMENTS` KV namespace, with no
   expiry, and forgets it when the buyer leaves the organization. The setup guide's new section, "One claim
   covers later purchases", has the two keys and how to delete them.
+- One claim also covers orders already waiting. When a claim is granted, every other order waiting on a claim
+  under the same email is given to the same GitHub account, and your endpoint gets `access.granted` and
+  `claim.completed` for each. If the claim came too soon to see an order, opening that order's
+  `/claim/by-txn/` link gives it, with nothing to type. An order refunded while it waits is never given. The
+  worker lists each waiting order in `ENTITLEMENTS` as `waiting:<hash>:<provider>:<transaction id>`, until its
+  claim ends or 30 days pass. An order that was waiting before you deployed this version has no such entry, so
+  its link is what gives it.
 
 ### Changed
 
-- A sale in `claim` mode costs 15 Workflow steps and 7 KV writes, up from 13 and 5, because the worker now
-  remembers the buyer. The free-plan figure for `claim` mode moves from about 200 to about 140 sales a day. A
-  later sale to that buyer costs 9 steps and 2 writes. A refund that takes a buyer out of the organization
-  costs one step more and one KV write to record the departure. Clearing the saved claim adds one KV write
-  and one delete per email. The free plan still carries about 140 `username` sales or 105 `claim` sales
-  per day if each sale is refunded.
+- A sale in `claim` mode costs 16 Workflow steps, 8 KV writes and 3 KV deletes, up from 13, 5 and 2, because
+  the worker now remembers the buyer and looks for their other waiting orders. The free-plan figure for
+  `claim` mode moves from about 200 to about 125 sales a day. A later sale to that buyer costs 10 steps and 2
+  writes. A refund that takes a buyer out of the organization costs one step more and one KV write to record
+  the departure. Clearing the saved claim adds one KV write and one delete per email. The free plan still
+  carries about 140 `username` sales or 100 `claim` sales per day if each sale is refunded.
+- A claim whose grant stops on an unexpected error, such as GitHub not answering through every retry, now
+  opens on a form that says so. Before, the form gave no reason.
 - A buyer leaves the organization after a refund only when no live purchase entitles them to a team and
   GitHub says they are in none, teams you added them to by hand included. Before, the worker looked only at
   the teams in your `productTeamMap`, so a buyer in any other team was removed. The check is one GitHub read
