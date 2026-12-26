@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: a refund's instance id carries the product it names.
 
 import { Hono } from 'hono'
 import type {
@@ -223,6 +224,7 @@ export function createWorker({
       event.event_type,
       event.transaction_id,
       event.is_full_refund,
+      event.refunded_line,
     )
     // `webhook`: verification passed above, so this grant descends from a signed (or shared-secret)
     // provider delivery. Stated explicitly rather than left to the default - a reader of the record

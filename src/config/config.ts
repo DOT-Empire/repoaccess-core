@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: checks `lineTeams`, and settles what an order with lines is
+// granted and revoked by.
 
 import type {
   NormalizedEvent,
@@ -9,6 +11,7 @@ import type {
   RevokePolicy,
 } from '../types'
 import { isValidGithubUsername } from '../username'
+import { teamsOf, type OrderLine } from '../lines'
 
 /**
  * What the seller's policy says a refund/dispute should do. Shared by every place that judges one -
@@ -128,6 +131,25 @@ export function warnUngrantableConfig(
 }
 
 /**
+ * Refuse a `lineTeams` entry that names no team. It would take a buyer's money for a product that gives
+ * them nothing, and look like a grant that worked.
+ */
+export function assertLineTeams(
+  lineTeams: RepoAccessConfig['lineTeams'],
+): void {
+  for (const [id, teams] of Object.entries(lineTeams ?? {})) {
+    if (
+      !Array.isArray(teams) ||
+      teams.length === 0 ||
+      !teams.every((slug) => typeof slug === 'string' && slug.trim() !== '')
+    )
+      throw new Error(
+        `RepoAccessConfig.lineTeams[${JSON.stringify(id)}] must be a list of one or more team slugs. Leave the entry out to give the team \`addon-${id}\`.`,
+      )
+  }
+}
+
+/**
  * Validate a whole config. Refuses what is inoperable, warns about what is merely empty.
  *
  * The other three config keys need nothing on this axis, and that is a decision rather than an
@@ -141,6 +163,7 @@ export function assertRepoAccessConfig(
 ): RepoAccessConfig {
   assertGithubOrg(config.githubOrg)
   assertProductTeamMap(config.productTeamMap)
+  assertLineTeams(config.lineTeams)
   warnUngrantableConfig(config.productTeamMap, warn)
   return config
 }
@@ -199,4 +222,16 @@ export function resolveProductConfig(
       ? undefined
       : (map[adapter] as Record<string, ProductConfig> | undefined)
   return perAdapter?.[productId] ?? map.defaults
+}
+
+/**
+ * What an order with lines is granted and revoked by. It takes no entry in the product map, because an
+ * unmapped product falls to `defaults`, whose policy may never revoke.
+ */
+export function orderConfig(lines: OrderLine[]): ProductConfig {
+  return {
+    teams: teamsOf(lines),
+    grant_mode: 'claim',
+    revoke_policy: { mode: 'auto_revoke' },
+  }
 }

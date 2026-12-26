@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-05: grants on payment_intent.succeeded.
+// Modified by DOT-Empire on 2026-12-26: reads an order's lines, and refunds that name a product.
 
+import { isLineId, readLines } from '../lines'
 import type { NormalizedEvent, PaymentAdapter, RawRequest } from '../types'
 
 /**
@@ -72,6 +74,23 @@ function productId(object: Record<string, unknown>): string {
   return asString(metadata?.product_id) ?? ''
 }
 
+/** The lines of an order of several products, as a field of the event only when the order has them. */
+function linesOf(
+  object: Record<string, unknown>,
+): Pick<NormalizedEvent, 'lines'> {
+  const lines = readLines(
+    object.metadata as Record<string, unknown> | undefined,
+  )
+  return lines === undefined ? {} : { lines }
+}
+
+/** The product a refund names in its own metadata. A refund carries none of its payment's metadata. */
+function refundedLine(refund: Record<string, unknown>): string | null {
+  const metadata = refund.metadata as Record<string, unknown> | undefined
+  const product = asString(metadata?.product)
+  return product !== null && isLineId(product) ? product : null
+}
+
 interface StripeEvent {
   type?: unknown
   data?: { object?: Record<string, unknown> }
@@ -110,6 +129,7 @@ function paidSession(object: Record<string, unknown>): NormalizedEvent | null {
     // The success_url redirect carries the checkout session id (cs_...), not the
     // payment_intent. Alias it -> transaction_id so /claim/by-txn resolves from the redirect.
     redirect_alias_id: asString(object.id) ?? undefined, // cs_... (checkout session id)
+    ...linesOf(object),
   }
 }
 
@@ -127,7 +147,8 @@ function paidPaymentIntent(
   const transactionId = asString(object.id)
   if (!transactionId) return null
   const product = productId(object)
-  if (!product) return null
+  const order = linesOf(object)
+  if (!product && order.lines === undefined) return null
   const metadata = object.metadata as Record<string, unknown> | undefined
   return {
     event_type: 'payment_success',
@@ -136,15 +157,16 @@ function paidPaymentIntent(
     buyer_email: asString(metadata?.email) ?? asString(object.receipt_email),
     github_username: githubUsername(object),
     is_full_refund: null,
+    ...order,
   }
 }
 
 /**
- * Why a verified Checkout or PaymentIntent event is acknowledged with nothing to do, or null when it
- * is not one of those. These are recognised events whose correct outcome is "no grant": answering
- * them 400 would make Stripe retry a right decision for days.
+ * Why a verified event is acknowledged with nothing to do, or null when there is something to do. These
+ * are recognised events whose correct outcome is to change nothing: answering them 400 would make Stripe
+ * retry a right decision for days.
  */
-function nothingToGrant(event: StripeEvent): string | null {
+function nothingToDo(event: StripeEvent): string | null {
   const status = event.data?.object?.payment_status
   if (event.type === 'checkout.session.completed') {
     // A delayed payment method (a bank debit, a voucher) completes the session before the money
@@ -160,7 +182,16 @@ function nothingToGrant(event: StripeEvent): string | null {
     if (object.status !== 'succeeded') return 'payment intent not succeeded'
     // A Payment Link's PaymentIntent carries no product: its Checkout Session holds the metadata and
     // makes the grant, so taking the shared instance id here would leave that grant deduped empty.
-    if (!productId(object)) return 'no product_id on the payment intent'
+    // Lines that are there and cannot be read are never "nothing": they go on to be reported as failed.
+    if (!productId(object) && linesOf(object).lines === undefined)
+      return 'no product_id on the payment intent'
+  }
+  if (event.type === 'refund.created' || event.type === 'refund.updated') {
+    // `charge.refunded` arrives beside it and says whether the whole payment went back.
+    const refund = event.data?.object
+    if (!refund) return null
+    if (refundedLine(refund) === null) return 'refund names no product'
+    if (!asString(refund.payment_intent)) return 'refund of no payment intent'
   }
   return null
 }
@@ -188,18 +219,18 @@ export const stripe: PaymentAdapter = {
   },
 
   // Runs after verification and before parse. It claims only the recognised events whose
-  // outcome is "no grant" and acknowledges them 200 without an enqueue; every other body (including
+  // outcome is to change nothing and acknowledges them 200 without an enqueue; every other body (including
   // malformed JSON and event types this adapter does not know) returns null and falls through to
   // `parse` untouched, which still answers those 400.
   handle: async (raw: RawRequest): Promise<Response | null> => {
     const event = readEvent(raw)
     if (!event) return null
-    const reason = nothingToGrant(event)
+    const reason = nothingToDo(event)
     if (!reason) return null
     console.log(
       JSON.stringify({
         level: 'info',
-        msg: 'stripe webhook acknowledged, nothing to grant',
+        msg: 'stripe webhook acknowledged, nothing to do',
         event_type: event.type,
         reason,
       }),
@@ -245,6 +276,24 @@ export const stripe: PaymentAdapter = {
           buyer_email: asString(billing?.email),
           github_username: null,
           is_full_refund: isFullRefund,
+        }
+      }
+
+      // The refund's status is not read: a refund that failed still ends its product, because the
+      // buyer still wants their money back.
+      case 'refund.created':
+      case 'refund.updated': {
+        const transactionId = asString(object.payment_intent)
+        const line = refundedLine(object)
+        if (!transactionId || line === null) return null
+        return {
+          event_type: 'refund',
+          product_id: '',
+          transaction_id: transactionId,
+          buyer_email: null,
+          github_username: null,
+          is_full_refund: null,
+          refunded_line: line,
         }
       }
 

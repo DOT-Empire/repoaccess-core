@@ -1,4 +1,5 @@
 <!-- Modified by DOT-Empire on 2026-12-21: the Stripe event list names payment_intent.succeeded. -->
+<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, who leaves the organization, and one claim for later purchases. -->
 
 # Deliver GitHub repo access on payment - setup guide
 
@@ -38,23 +39,35 @@ Two of Cloudflare's free-plan limits are the ones that bind here: **1,000 KV wri
 | What happens                                                  | Workflow steps | KV writes | KV deletes |
 | ------------------------------------------------------------- | -------------- | --------- | ---------- |
 | Sale in `username` mode (the handle arrived with the payment) | 8              | 2         | 0          |
-| Sale in `claim` mode (the buyer enters their handle)          | 13             | 5         | 2          |
-| Refund, chargeback or ended access, access revoked            | 11 to 12       | 0         | 1          |
+| Sale in `claim` mode (the buyer enters their handle)          | 15             | 7         | 2          |
+| Later sale to a buyer who claimed before                      | 9              | 2         | 0          |
+| Refund, chargeback or ended access, access revoked            | 12 to 13       | 0         | 1          |
+| Refund that names one product in an order of several          | 12 to 15       | 1         | 0          |
 
 Those figures are for the Stripe adapter, one team per product, and a buyer who is not already a
 member. One step and one write of each sale is the alias that lets your `success_url` redirect resolve
 to the purchase; an adapter whose redirect already carries the transaction id does not pay it. One of the
-`claim` mode writes is made by the claim page itself when the buyer submits, not by the Workflow. A revoke
-costs 12 steps while the buyer's invitation is still pending and 11 once it is accepted, one step more for
-each further team your product map names (the last thing it does before removing anyone from the
-organization is check every configured team to see what their other purchases still entitle them to), and
-one more step plus one call per team when it re-issues an invitation for teams another purchase entitles.
+`claim` mode writes is made by the claim page itself when the buyer submits, not by the Workflow, and two
+more are how the worker [remembers the buyer](#one-claim-covers-later-purchases). Each team past the first
+adds two steps to a sale and one to its refund.
+
+A revoke costs 13 steps while the buyer's invitation is still pending and 12 once it is accepted, and one
+more step plus one call per team when it re-issues an invitation for teams another purchase entitles. The
+last thing it does before removing anyone from the organization is ask GitHub, in one step, whether they are
+still in any team. If GitHub refuses your token that read, the worker lists your teams and checks each one
+instead, which costs one step for every 100 teams you have and one for every team it checks. A buyer who
+leaves the organization is then forgotten, which adds two KV deletes for each email they claimed with.
+
+The last row counts both events Stripe sends for such a refund: the refund itself, which names the product,
+and a `charge.refunded` beside it, which names nothing and changes nothing. It is the lower figure once the
+buyer has accepted their invitation, and the higher one while it is pending, because cancelling it means
+inviting them again for the products they keep.
 
 Divide the limits by the table and the free plan carries roughly:
 
 - **about 375 sales a day** in `username` mode,
-- **about 200 a day** in `claim` mode,
-- **about 150 a day** even if every single sale is refunded.
+- **about 140 a day** in `claim` mode, and about 330 to buyers who claimed before,
+- **about 140 a day** in `username` mode and **105** in `claim` mode even if every single sale is refunded.
 
 Which limit binds first changes with the mode: `username` runs out of steps first, `claim` runs out of
 writes first.
@@ -309,10 +322,12 @@ support.
      segment for obscurity. It lives **only in this webhook URL** (and your own notes) - it is **not** a
      worker secret. Stripe signs every delivery, and signature verification is the real gate, so the
      worker doesn't validate the path.
-   - **Subscribe to exactly these five events:** `checkout.session.completed` (the purchase),
+   - **Subscribe to exactly these seven events:** `checkout.session.completed` (the purchase),
      `checkout.session.async_payment_succeeded` (a purchase paid by a delayed method, such as a bank
      debit, once the money settles), `payment_intent.succeeded` (a purchase through your own payment
-     form, with `product_id` in the PaymentIntent's metadata), `charge.refunded`, and
+     form, with `product_id` or `lines` in the PaymentIntent's metadata), `charge.refunded`,
+     `refund.created` and `refund.updated` (a refund of one product in an order of several, see
+     [Orders that hold several products](#orders-that-hold-several-products)), and
      `charge.dispute.created` (the chargeback).
 3. **Copy the webhook signing secret** (`whsec_…`) - it becomes the `STRIPE_WEBHOOK_SECRET` secret in
    Step 6.
@@ -370,8 +385,8 @@ two have a form that looks wrong the first time.
   display name.
 - **`teams` are team SLUGS** - the lowercased, hyphenated tail of the team URL,
   `github.com/orgs/YOUR-ORG/teams/TEAM-SLUG`. **Not the display name.** A team shown as "Pro Buyers" has
-  the slug `pro-buyers`, and putting `Pro Buyers` in the map grants nothing at all: the worker looks up
-  a team that does not exist, the buyer pays, and nothing happens.
+  the slug `pro-buyers`, and putting `Pro Buyers` in the map grants nothing at all: the worker asks for
+  a team that does not exist, and the sale ends in `access.failed` with the reason `github_error`.
 - **`product_id` is the provider's product identifier**, not its price identifier. With Stripe that is
   the `prod_…` id from the product's own page, never `price_…`, and it reaches the worker because you
   set it as `metadata.product_id` in Step 4.
@@ -397,6 +412,10 @@ The options, in full:
     that left that unset would be skipped too.
   - **`defaults`** (required key) - the fallback for any product not in the map. See the warning below;
     keep it empty unless you mean it.
+- **`lineTeams`** (optional) - the team slugs each product of an order of several gives, keyed by the
+  product's id in that order. A product left out gives the team `addon-<id>`, and an entry that names no
+  team stops the worker from running. See
+  [Orders that hold several products](#orders-that-hold-several-products).
 - **`branding`** (optional) - the look of the claim and delivery pages.
   - **`name`**, **`logoUrl`**, **`faviconUrl`** - a URL may be `http`, `https` or relative. A dangerous
     scheme (`javascript:`, `data:`) is dropped rather than rendered, and the page falls back to your
@@ -436,6 +455,8 @@ The options, in full:
     without `sequence`: treat an absent `sequence` as older than any present one.
     An `access.failed` with reason `transaction_revoked` and the `access.revoked` for the same transaction
     can share a `sequence`: they describe one transition, the refund's, and neither outranks the other.
+    An `access.revoked` for one product of an order of several carries no `sequence`. It names only the
+    teams that product gave, and the rest of the order still stands.
 - **`e2e`** (optional) - settings for the synthetic end-to-end check, read by setup tooling only and
   never on the request or Workflow path. **`testUsername` must be an account YOU own**: the check sends
   it a real org invitation, then takes it back by sending the worker a matching synthetic full refund -
@@ -457,13 +478,45 @@ window). A dispute after 180 days won't auto-revoke - handle it manually.
 > **never auto-restores** access if you later win the dispute - re-grant manually (Team → Members → **Add a
 > member**, or re-issue the claim link); it reconciles around manual changes.
 
+### Orders that hold several products
+
+One payment can sell several products, each with its own team. List them in the PaymentIntent's metadata
+under `lines`, in place of `product_id`:
+
+```
+lines = my-plugin:9700,invoice-page:4900,sales-stack:9900
+```
+
+- **An entry is `<id>:<paid cents>`**, or `<id>:<paid cents>:<bundle id>` for a product bought in a bundle.
+  The cents are a whole number above zero. An id is lowercase letters, digits and hyphens, starts with a
+  letter or a digit, has 40 characters at most, and appears once in an order.
+- **One key holds five entries.** Fill `lines` first, then go on in `lines_2`, up to `lines_5`.
+- **The buyer makes one claim** and joins every product's teams. A handle that came with the payment skips
+  the claim page, as it does for one product. `productTeamMap` plays no part in such an order, and its
+  refunds revoke as the table below says.
+- **A list the worker cannot read grants nothing.** It sends `access.failed` with the reason
+  `unreadable_lines`, and the Workflow instance ends Errored.
+
+**To refund one product, put its id in the refund's own metadata** under `product`:
+
+| What Stripe reports                                            | What ends                         |
+| -------------------------------------------------------------- | --------------------------------- |
+| A refund whose metadata names a `product` of the order         | That product, whatever its status |
+| A full refund, or a dispute                                    | Every product                     |
+| Any refund of an order of one product                          | That product                      |
+| A partial refund that names no product, in an order of several | Nothing                           |
+
+You can add `product` to a refund after making it: the worker acts on the `refund.updated` Stripe then sends.
+When the buyer has not claimed yet, their claim gives them everything but the refunded product.
+
 ### What a revoke actually removes (and what it leaves alone)
 
 A refund revokes **the product that was refunded** - not the buyer. This matters the moment you sell more
 than one thing, so it is worth being precise:
 
 1. **The teams on that grant only.** The worker removes the buyer from the teams mapped to the refunded
-   product. Teams that came from a _different_ purchase are not touched.
+   product. Teams that came from a _different_ purchase, or from another product of the same order, are not
+   touched.
 2. **Any pending invitation** for that buyer is cancelled (an unaccepted invite is still a grant in flight).
    When another purchase still entitles the buyer to a team, the worker then invites them again for exactly
    those teams, so a purchase they have not accepted yet survives the refund of a different one. That costs
@@ -471,31 +524,27 @@ than one thing, so it is worth being precise:
    email: a buyer's unaccepted teams all travel on one organization invitation, and cancelling it is how
    the refunded team is kept from being accepted later. When the refund keeps a team of its own (see below),
    the invitation still carries that team and is left alone.
-3. **Org membership is then reconciled against live GitHub state.** The worker asks GitHub which of your
-   configured teams the buyer is still in. If they are still in **any** of them, they **keep their org
-   membership** and everything that other purchase entitles them to. Only when they are in **no** product
-   team at all does the worker remove them from the organization - because an org member with no team gets
+3. **Org membership goes last, and only when nothing says to keep it.** A buyer with another live purchase
+   **keeps their org membership** and everything that purchase entitles them to. Otherwise the worker asks
+   GitHub whether the buyer is still in any team of the organization, and one is enough to keep them. Only a
+   buyer in **no** team at all is removed from the organization - because an org member with no team gets
    nothing anyway (Base permissions are `No permission`), so leaving them there would be untidy, not
-   generous.
+   generous. If GitHub's answer cannot be read, the worker removes nobody and logs why.
 
 So the case sellers worry about is already handled: a buyer who owns product A, then buys product B and
-refunds B, loses B and **keeps A**. The check is made against GitHub itself, not against the worker's
-records, so it stays correct even after a grant record has aged out of the 180-day window.
+refunds B, loses B and **keeps A**. The last check is made against GitHub itself, not against the worker's
+records, so it stays correct even after a grant record has aged out of the 180-day window. It covers every
+team in the organization, so a buyer you put in a team by hand (a `beta-testers` team, say) stays too.
 
 > **A team two purchases share is kept while another purchase still entitles it.** If two products map to
 > the **same** team (two price points for one repository, an item and a bundle that contains it), refunding one keeps
 > that team, and any pending invitation that carries it, for as long as another purchase by the same buyer
 > still entitles it, including one whose grant is still being processed. The team goes when the last
 > purchase that entitles it is refunded, and if the purchase it was kept for fails to be granted instead,
-> the worker removes the team then. Purchases granted before 3.2.0 are not in the worker's record of
-> what each buyer holds, so they revoke as before: refunding one removes its teams unless a purchase granted
-> since still entitles them, and no refund counts an older purchase as keeping a team.
-
-> **One caveat worth knowing.** That reconciliation only looks at teams **declared in your
-> `productTeamMap`**. If you manually put a buyer in some other team (a `beta-testers` team, say), the worker
-> cannot see it, may conclude they hold nothing, and remove them from the org - which drops every team
-> membership, that manual one included. If a team should protect a buyer's org membership, declare it in the
-> config (an entry with an empty product mapping is enough).
+> the worker removes the team then. A purchase counts for the 180 days its grant record lasts, and an order
+> with `lines` for as long as its products stand. Purchases granted before 3.2.0 are not in the worker's
+> record of what each buyer holds, so they revoke as before: refunding one removes its teams unless a
+> purchase granted since still entitles them, and no refund counts an older purchase as keeping a team.
 
 > **Keep `defaults` empty / `log_only` unless you mean it.** Any product that isn't in the map - and
 > any stray webhook from an adapter you composed - falls through to `defaults`. Empty `defaults.teams`
@@ -550,8 +599,8 @@ team go.
 
 **A buyer who was already a member of your organization** before their first purchase, for any reason, never
 receives an invitation: every purchase adds them to teams directly, and every refund removes teams and, when
-no configured team is left, the organization membership. If they should keep that membership regardless,
-declare the team that protects it in the product map, as the caveat above explains.
+they are in no team at all, the organization membership. If they should keep that membership regardless, put
+them in any team of the organization.
 
 ### Sandbox vs production (optional)
 
@@ -585,16 +634,17 @@ two `grant_mode`s:
 - **After checkout (`claim` mode).** Collect nothing at checkout. The buyer receives a one-time claim
   link after paying and enters their username on the claim page. Use this if you can't (or don't want
   to) add a checkout field. `username` mode automatically falls back to `claim` when the username is
-  missing, malformed or matches no GitHub account.
+  missing, malformed or matches no GitHub account. A buyer claims once: see
+  [One claim covers later purchases](#one-claim-covers-later-purchases).
 
 > **Where a purchase has a pending claim, treat its transaction id as a delivery credential - even
 > though your provider doesn't.** The post-checkout redirect hands the worker a transaction (or checkout
 > session) id and the worker answers with that purchase's state. **If that purchase is waiting on a
 > claim, the answer is its claim page**, so anyone holding the id can enter a GitHub username there
-> until it is claimed or expires. That covers every `claim`-mode purchase, and any `username`-mode
-> purchase whose handle was missing, malformed or matched no GitHub account, so the worker fell back to
-> a claim. A `username`-mode purchase that granted directly has no claim to reach - the id answers with
-> a neutral "access is set up" page and nothing else. Your provider treats that id as an ordinary
+> until it is claimed or expires. That covers every `claim`-mode purchase by a buyer who has not claimed
+> before, and any `username`-mode purchase whose handle was missing, malformed or matched no GitHub account,
+> so the worker fell back to a claim. A purchase that granted directly has no claim to reach - the id answers
+> with an "access is set up" page that names the GitHub account and nothing else. Your provider treats that id as an ordinary
 > reference and puts it in dashboards, receipts and logs, so wherever a claim may be pending, keep it
 > out of shared channels: don't paste one into a group chat, a public ticket or a screenshot.
 
@@ -605,6 +655,48 @@ matches someone else's account invites that person, so ask buyers to check it;
 [the troubleshooting section below](#a-buyer-says-they-didnt-get-access) says what to do if it happens.
 There's deliberately **no "Login with GitHub"** step - the invite-acceptance is the
 ownership check, and the worker never phones home.
+
+### One claim covers later purchases
+
+When a claim is granted, the worker remembers which GitHub account goes with the checkout email. A later
+purchase with that email and no username, of any product, is granted to that account at once, and its claim
+link opens on the page that says access is set up. Upper and lower case in the email make no difference.
+
+The buyer is asked again when:
+
+- they check out with another email,
+- the account no longer exists on GitHub. A renamed account counts as gone, unless somebody else has taken
+  the old name, and then that person is invited,
+- a refund took them out of the organization, which makes the worker forget the account and every email that
+  led to it,
+- they buy within about a minute of their first claim, because the store can take that long to show it. A
+  purchase already waiting on a claim of its own keeps waiting too.
+
+A username that arrives with the payment always wins, and is not remembered.
+
+**What is stored.** Two entries in your `ENTITLEMENTS` KV namespace for each email, and neither expires:
+
+| Key                                        | Value               |
+| ------------------------------------------ | ------------------- |
+| `buyer_login:<hash>`                       | The GitHub username |
+| `buyer_of:<username in lower case>:<hash>` | `1`                 |
+
+`<hash>` is the SHA-256 of the email, trimmed and in lower case. The address itself is never in these
+entries, but anyone who can read your KV and already knows an address can hash it and look it up, so treat
+them as personal data.
+
+**To make the worker ask one buyer again**, because they changed GitHub account or asked you to erase their
+data, delete both entries. Add `--env production` for the production worker:
+
+```
+npx wrangler kv key delete "buyer_login:<hash>" --binding ENTITLEMENTS --remote
+npx wrangler kv key delete "buyer_of:<username in lower case>:<hash>" --binding ENTITLEMENTS --remote
+```
+
+> **The email is not checked, so it decides who gets the access.** Whoever pays with an address that claimed
+> before is buying for the account that claimed with it, and their claim link names that account. If a buyer
+> says their purchase went to an account that is not theirs, someone claimed with their address first, often
+> through a typo. Delete the two entries and add the buyer by hand.
 
 ## Step 6 - Secrets
 
@@ -701,9 +793,15 @@ are quick to resolve. Work down this list.
 5. **`access.failed → rate-limited` (`429`)** = new-org invite cap (50/24h in the first month). The
    worker backs off and retries automatically - it'll land within the window. For a launch, age the
    org first.
-6. **`claim.pending`, never completed** = the buyer didn't finish the claim page. Claim links are
+6. **`access.failed → github_error`** = GitHub refused the grant for a reason the buyer cannot fix. The
+   usual one is a team that does not exist: check that every slug the product gives, `addon-<id>` included,
+   is a real team in your organization. Create it, then add the buyer by hand.
+7. **`access.failed → unreadable_lines`** = the payment listed several products in a form the worker could
+   not read, and nothing was granted. Correct what writes `lines` (see
+   [Orders that hold several products](#orders-that-hold-several-products)), then add the buyer by hand.
+8. **`claim.pending`, never completed** = the buyer didn't finish the claim page. Claim links are
    **single-use and expire after 30 days** - re-issue a fresh link if theirs lapsed.
-7. **No event at all** = the webhook didn't arrive or didn't verify. Check Stripe sent it (re-send it
+9. **No event at all** = the webhook didn't arrive or didn't verify. Check Stripe sent it (re-send it
    from the dashboard), the URL + secret path are right, and signature verification passed (a
    transformed/re-serialized body breaks the HMAC - see above).
 
@@ -723,7 +821,9 @@ with it.
 > **Already accepted:** remove that account from the product team, then from the organization if that
 > team was the only thing they held - the same reconciliation the worker does, and the same caveat
 > applies, so leave the org membership alone if they legitimately bought something else. Then invite
-> the buyer.
+> the buyer. **If the wrong handle was entered on the claim page,** the worker also remembers it for the
+> buyer's next purchase, so delete its two entries as
+> [One claim covers later purchases](#one-claim-covers-later-purchases) shows.
 >
 > **What bounds this:** the worker only ever grants against a signature-verified paid event. So the
 > worst a wrong handle can cost you is a purchase delivered to the wrong account - never access
@@ -743,10 +843,8 @@ has no access to anything, so there was nothing left to be a member for. A buyer
 purchase stays in that purchase's team, keeps that product, and never sees the organization email.
 
 If a buyer with a _second, still-paid_ product does somehow lose access, that is a real bug and not this
-behavior - check that the team backing the second product is declared in your `productTeamMap` (see the
-caveat under "What a revoke actually removes"). A team the config does not know about is invisible to the
-reconciliation. The one known exception is a team both products share when one of them was bought before
-3.2.0: see the shared-team note in the same section.
+behavior. The one known exception is a team both products share when one of them was bought before 3.2.0: see
+the shared-team note under "What a revoke actually removes".
 
 ---
 

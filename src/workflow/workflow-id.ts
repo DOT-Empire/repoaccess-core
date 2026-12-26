@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: a refund that names a product carries it in its id.
 
 /**
  * Cloudflare Workflows instance-id constraints. Verified against BOTH the public docs
@@ -70,6 +71,10 @@ export function refundScopeOf(isFullRefund: boolean | null): RefundScope {
  * choice: an enqueue site that forgets the scope does not quietly produce an old-shaped id, it fails
  * to compile. Non-refund callers pass `null` and it is ignored.
  *
+ * A REFUND THAT NAMES A PRODUCT CARRIES THE PRODUCT INSTEAD, as `refundedLine`. Several refunds of one
+ * payment can each name a different product and each is its own answer, so without the name in the id
+ * the second would be dropped as a repeat of the first. A repeat of one named refund keeps its id.
+ *
  * DEPLOY SAFETY. No step shape changes and no stored record changes, so a deploy carrying this needs
  * no migration and no drain. The one behavioural effect is at the boundary: an event arriving after
  * the deploy builds a new-shape id, so it does NOT collide with an old-shape instance that already
@@ -84,10 +89,15 @@ export async function workflowInstanceId(
   eventType: string,
   transactionId: string,
   isFullRefund: boolean | null,
+  refundedLine?: string,
 ): Promise<string> {
   // Gated on the event type, and the suffix joins BEFORE the length check so a readable id that only
   // fits without its scope is correctly sent down the hash path rather than shipped scopeless.
-  const suffix = eventType === 'refund' ? `-${refundScopeOf(isFullRefund)}` : ''
+  const scope =
+    refundedLine === undefined
+      ? refundScopeOf(isFullRefund)
+      : `line-${refundedLine}`
+  const suffix = eventType === 'refund' ? `-${scope}` : ''
   const readable = `${adapter}-${eventType}-${transactionId}${suffix}`
   if (
     readable.length <= MAX_WORKFLOW_INSTANCE_ID_LENGTH &&
@@ -102,8 +112,8 @@ export async function workflowInstanceId(
   // validates it against WORKFLOW_INSTANCE_ID_PATTERN (only the reserved name `buyer` is refused). An
   // adapter name outside that pattern therefore yields an id the runtime rejects here, even though the
   // readable form above was checked.
-  // Room is reserved for the suffix and it is appended AFTER, because both scopes of one transaction
-  // hash the same digest - a suffix lost to the slice here would restore the whole defect for exactly
+  // Room is reserved for the suffix and it is appended AFTER, because every scope of one transaction
+  // hashes the same digest - a suffix lost to the slice here would restore the whole defect for exactly
   // the providers whose transaction ids are awkward.
   const hashed = `${adapter}-${eventType}-${digest}`.slice(
     0,

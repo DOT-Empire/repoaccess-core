@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: an order of several products is granted and refunded line by
+// line, a buyer leaves the organization only when GitHub names no team they are in, a missing team is
+// never blamed on the username, and one claim covers later purchases from the same email.
 
 import {
   WorkflowEntrypoint,
@@ -22,16 +25,26 @@ import type {
 import {
   assertProductTeamMap,
   makeConfigGate,
+  orderConfig,
   resolveProductConfig,
   revokeGate,
 } from '../config/config'
+import {
+  endsOrder,
+  orderLines,
+  standingLines,
+  teamsOf,
+  type OrderLine,
+} from '../lines'
 import { sha256Hex } from './workflow-id'
 import { verifyApiCallback } from '../security/verify'
 import { isValidGithubUsername } from '../username'
 import {
   github,
   isRateLimited,
+  readTeamsAnswer,
   INVITE_PAGE_SIZE,
+  TEAM_PAGE_SIZE,
   type GithubResult,
 } from '../github'
 import {
@@ -63,6 +76,11 @@ import {
   type GuardSnapshot,
   type RefundFacts,
 } from '../claim/claim-guard'
+import {
+  forgetLogin,
+  recallLogin,
+  rememberLogin,
+} from '../claim/remembered-login'
 
 const KV_MIN_TTL_SEC = 60 // Cloudflare KV floor for expirationTtl
 
@@ -78,6 +96,10 @@ const MAX_GH_ATTEMPTS = 8
 // unbounded loop against a pathological org is its own hazard - so we page to this cap and, if we hit
 // it without finding the invite, surface a non-fatal warn (the team removal already happened).
 const INVITE_PAGE_CAP = 20
+
+// The same cap on listing the organization's teams, for the check that stands in when GitHub refuses the
+// one-read one. An organization with more teams than this is never fully checked, so nobody leaves it.
+const TEAM_PAGE_CAP = 20
 
 // Outbound delivery retry policy. The emit step lets the durable engine retry transient
 // delivery failures; after exhaustion the emit step swallows the error (the grant already happened -
@@ -127,6 +149,8 @@ export type AccessFailedReason =
   // ended. Nothing was granted and no claim was minted - emitted so the seller sees the refusal rather
   // than silence, which is what let a refunded claim stay redeemable in the first place.
   | 'transaction_revoked'
+  // The payment lists the products it paid for and the list cannot be read. Nothing was granted.
+  | 'unreadable_lines'
 
 /**
  * Where a DIRECT enqueue lands when its caller said nothing about how it was authorized.
@@ -147,7 +171,10 @@ const DEFAULT_GRANT_ORIGIN: GrantOrigin = 'rpc'
 interface GrantRecord {
   github_username: string
   org: string
+  /** The teams in place. On an order with lines, those a refunded line gave are gone from it. */
   teams: string[]
+  /** Every line of an order of several products, ended ones included. */
+  lines?: OrderLine[]
   product_id: string
   granted_at: string
   /**
@@ -310,20 +337,6 @@ function generateToken(): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-function collectAllTeams(map: ProductTeamMap): string[] {
-  const teams = new Set<string>()
-  const add = (cfg: ProductConfig | undefined) => {
-    for (const slug of cfg?.teams ?? []) teams.add(slug)
-  }
-  for (const [key, value] of Object.entries(map)) {
-    if (key === 'defaults') add(value as ProductConfig)
-    else
-      for (const cfg of Object.values(value as Record<string, ProductConfig>))
-        add(cfg)
-  }
-  return [...teams]
-}
-
 // --- grant ------------------------------------------------------------------
 
 /**
@@ -354,6 +367,72 @@ async function writeSessionAlias(
   })
 }
 
+/** The login a buyer claimed with before, for a purchase that names an email and no username. */
+async function rememberedLogin(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  adapter: string,
+  event: NormalizedEvent,
+): Promise<string | null> {
+  if (event.github_username || !event.buyer_email) return null
+  return step.do(`buyer-login-read:${adapter}:${event.transaction_id}`, () =>
+    recallLogin(env, event.buyer_email),
+  )
+}
+
+/**
+ * Keep the login of a granted claim for the buyer's later purchases. A refund running beside this grant
+ * may already have taken the login out of the organization and found nothing to forget, so nothing is
+ * kept for a login its ledger no longer names. Failing here costs the buyer a second claim later, so it
+ * never fails the grant.
+ */
+async function rememberClaimedLogin(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  adapter: string,
+  event: NormalizedEvent,
+  username: string,
+): Promise<void> {
+  if (!event.buyer_email) return
+  try {
+    await step.do(
+      `buyer-login-write:${adapter}:${event.transaction_id}`,
+      async () => {
+        const entitled = await buyerLedger(env, username).entitledTeams()
+        if (entitled.length === 0) return false
+        await rememberLogin(env, event.buyer_email, username)
+        return true
+      },
+    )
+  } catch (err) {
+    log('warn', 'claimed login not remembered, the next purchase will ask', {
+      transaction_id: event.transaction_id,
+      error: String(err),
+    })
+  }
+}
+
+/** Forget a login that is out of the organization or gone from GitHub. Never fails its caller. */
+async function forgetClaimedLogin(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  event: NormalizedEvent,
+  username: string,
+  labelPrefix: string,
+): Promise<void> {
+  try {
+    await step.do(`${labelPrefix}buyer-login-forget:${username}`, async () => {
+      await forgetLogin(env, username)
+      return true
+    })
+  } catch (err) {
+    log('warn', 'claimed login not forgotten, a later purchase may use it', {
+      transaction_id: event.transaction_id,
+      error: String(err),
+    })
+  }
+}
+
 async function runGrant(
   step: WorkflowStep,
   env: CloudflareBindings,
@@ -362,11 +441,14 @@ async function runGrant(
   adapter: string,
   event: NormalizedEvent,
   config: ProductConfig,
-  map: ProductTeamMap,
   sink: EventSink,
   fromClaim: boolean,
+  // Every line of an order of several products. Unset for an order sold by `product_id`.
+  lines: OrderLine[] | undefined,
+  // The username is the one an earlier claim left, and the buyer typed nothing for this purchase.
+  fromMemory: boolean,
+  writtenTeams: string[],
 ): Promise<void> {
-  const teams = config.teams ?? []
   const username = event.github_username
   const policy = config.revoke_policy ?? { mode: 'log_only' }
 
@@ -381,7 +463,11 @@ async function runGrant(
   const atEntry = refundVerdict(
     await guardSnapshot(step, env, 'claim-guard-entry', adapter, event),
     policy,
+    lines,
   )
+  // A product refunded before this grant is left out of it, and the rest of the order is granted.
+  const standing = atEntry.revoked ? undefined : atEntry.standing
+  const teams = standing ? teamsOf(standing) : (config.teams ?? [])
   if (atEntry.revoked) {
     const sequence = await guardPromote(
       step,
@@ -462,6 +548,7 @@ async function runGrant(
       adapter,
       event,
       teams,
+      lines,
       sink,
       reason,
       lastError,
@@ -480,15 +567,16 @@ async function runGrant(
       await buyerLedger(env, username).registerGrant(
         ledgerKey(adapter, event.transaction_id),
         teams,
+        standing,
       )
       return true
     },
   )
 
   const grantedTeams: string[] = []
-  // The teams this grant ADDED, as opposed to found already present. Only these can become a debt when
-  // this grant is revoked while another purchase keeps them (see `withdrawGrant`).
-  const writtenTeams: string[] = []
+  // What a failure for good gives back. An order of several products can fail on one team after writing
+  // another, with no grant record for a later refund to find, so its written teams would never be removed.
+  const undo = lines ? writtenTeams : []
   for (const slug of teams) {
     // Reconcile: 200 = already active OR pending → converged, skip. 404 = not a member → invite.
     const current = await ghStep(
@@ -525,8 +613,8 @@ async function runGrant(
         origin,
         adapter,
         event,
-        map,
         sink,
+        undo,
       )
       return
     }
@@ -539,9 +627,10 @@ async function runGrant(
       env,
       `team-put:${slug}:${username}`,
       (e) => github.addTeamMembership(e, org, slug, username),
-      revokedBeforeWrite(adapter, event, policy),
+      revokedBeforeWrite(adapter, event, policy, lines, slug),
     )
     if (isSkipped(put)) {
+      if (put.reason === LINE_ENDED) continue
       await abandonRevokedGrant(
         step,
         env,
@@ -549,7 +638,6 @@ async function runGrant(
         origin,
         adapter,
         event,
-        map,
         sink,
         teams,
         username,
@@ -560,8 +648,16 @@ async function runGrant(
       return
     }
     if (put.status !== 200 && put.status !== 201) {
-      const userNotFound = put.status === 404
-      // 404 = the GitHub login does not exist (user not found). For a NON-claim grant the buyer's
+      // GitHub answers a missing team and a missing account with the same 404, so the team is asked for on
+      // its own. Only a team that is there leaves the username to blame.
+      const userNotFound =
+        put.status === 404 &&
+        (
+          await ghStep(step, env, `team-exists:${slug}`, (e) =>
+            github.getTeam(e, org, slug),
+          )
+        ).status === 200
+      // The GitHub login does not exist (user not found). For a NON-claim grant the buyer's
       // up-front handle was simply wrong; this 404 lands on the FIRST team-add (a nonexistent login
       // fails immediately, so no teams are granted yet), so fall the whole grant back to a claim -
       // mint a token + emit claim.pending so the buyer can self-correct, rather than terminal
@@ -571,6 +667,9 @@ async function runGrant(
         // grant back to a claim AND stamp last_error on the new claim record so the claim form EXPLAINS
         // the re-ask ("we could not find <handle>") instead of silently re-prompting. The by-txn resolver
         // 302s to this claim, so the buyer lands on the form with the reason shown.
+        // A remembered login is forgotten instead, before anyone else can register the name, and the
+        // form explains nothing: there is no typing of theirs to correct.
+        if (fromMemory) await forgetClaimedLogin(step, env, event, username, '')
         await runClaimFallback(
           step,
           env,
@@ -579,9 +678,14 @@ async function runGrant(
           adapter,
           event,
           teams,
+          lines,
           sink,
-          'username not found, falling back to claim',
-          `We could not find the GitHub user "${username}". Check it and re-enter.`,
+          fromMemory
+            ? 'remembered username not found, falling back to claim'
+            : 'username not found, falling back to claim',
+          fromMemory
+            ? undefined
+            : `We could not find the GitHub user "${username}". Check it and re-enter.`,
         )
         await settleUncommittedGrant(
           step,
@@ -590,14 +694,14 @@ async function runGrant(
           origin,
           adapter,
           event,
-          map,
           sink,
+          undo,
         )
         return
       }
       // Otherwise terminal: a claim-originated 404 RETAINS the token for a corrected resubmit
-      // (userNotFound); 422 etc. are not correctable here. A 404 means the GitHub login doesn't exist
-      // (invalid_username); any other status is an un-correctable GitHub error.
+      // (userNotFound); 422 etc. are not correctable here. A login that doesn't exist is
+      // invalid_username; a missing team and any other status are errors the buyer cannot correct.
       await terminalFailure(
         step,
         env,
@@ -620,8 +724,8 @@ async function runGrant(
         origin,
         adapter,
         event,
-        map,
         sink,
+        undo,
       )
       return
     }
@@ -633,6 +737,7 @@ async function runGrant(
     github_username: username,
     org,
     teams: grantedTeams,
+    ...(lines ? { lines } : {}),
     product_id: event.product_id,
     granted_at: new Date().toISOString(),
     // The LEDGER copy, and the reason this is written before the event rather than only carried on
@@ -676,7 +781,7 @@ async function runGrant(
   )
   const commit = JSON.parse(committedJson) as CommitResult
   if (!commit.committed) {
-    const afterWrite = refundVerdict(commit.snapshot, policy)
+    const afterWrite = refundVerdict(commit.snapshot, policy, lines)
     log(
       'warn',
       'grant withdrawn: transaction revoked while the grant was in flight',
@@ -694,7 +799,6 @@ async function runGrant(
       origin,
       adapter,
       event,
-      map,
       sink,
       username,
       grantedTeams,
@@ -706,10 +810,15 @@ async function runGrant(
       await clearSubmittedMarker(step, env, adapter, event.transaction_id)
     return
   }
+  if (fromClaim) await rememberClaimedLogin(step, env, adapter, event, username)
 
+  const stillStanding = lines && standingLines(lines, commit.refunds ?? [])
+  const announcedTeams = stillStanding
+    ? grantedTeams.filter((slug) => teamsOf(stillStanding).includes(slug))
+    : grantedTeams
   await emitEvent(step, org, origin, sink, 'access.granted', event, {
     github_username: username,
-    teams: grantedTeams,
+    teams: announcedTeams,
     status: 'success',
     sequence: commit.sequence,
   })
@@ -721,11 +830,27 @@ async function runGrant(
   if (fromClaim) {
     await emitEvent(step, org, origin, sink, 'claim.completed', event, {
       github_username: username,
-      teams: grantedTeams,
+      teams: announcedTeams,
       status: 'success',
     })
     await consumeClaim(step, env, adapter, event.transaction_id)
   }
+
+  // A refund named one of the products after this grant registered it. The commit found that refund, and
+  // the refund found no grant to act on, so withdrawing the product falls to this instance.
+  if (standing && stillStanding && stillStanding.length < standing.length)
+    await withdrawEndedLines(
+      step,
+      env,
+      org,
+      origin,
+      adapter,
+      event,
+      sink,
+      record,
+      stillStanding,
+      'refund',
+    )
 }
 
 async function runClaimFallback(
@@ -736,12 +861,13 @@ async function runClaimFallback(
   adapter: string,
   event: NormalizedEvent,
   teams: string[],
+  lines: OrderLine[] | undefined,
   sink: EventSink,
   reason: string,
   // Set whenever the buyer TYPED a handle that can't grant (MALFORMED format, or valid-format but
   // NONEXISTENT on GitHub): recorded on the fresh claim record so the claim form explains WHY the
-  // buyer is being asked again. Omitted only for the no-handle fallback (nothing typed to
-  // correct-explain).
+  // buyer is being asked again. Omitted when the buyer typed nothing: a payment with no handle, and a
+  // login remembered from an earlier claim that GitHub no longer holds.
   lastError?: string,
 ): Promise<void> {
   log('info', 'grant → claim fallback', {
@@ -761,6 +887,7 @@ async function runClaimFallback(
         adapter,
         product_id: event.product_id,
         teams,
+        ...(lines ? { lines } : {}),
         buyer_email: event.buyer_email,
         transaction_id: event.transaction_id,
         expires_at: expiresAt,
@@ -950,6 +1077,7 @@ function refundFacts(event: NormalizedEvent): RefundFacts {
         ? event.event_type
         : 'refund',
     is_full_refund: event.is_full_refund,
+    ...(event.refunded_line === undefined ? {} : { line: event.refunded_line }),
   }
 }
 
@@ -983,7 +1111,8 @@ type Revocation = {
 }
 
 type RefundVerdict =
-  | { revoked: false }
+  // `standing`: the lines a named refund has not ended, on an order with lines.
+  | { revoked: false; standing?: OrderLine[] }
   | {
       revoked: true
       alreadyMarked: boolean
@@ -999,14 +1128,21 @@ type RefundVerdict =
  * judges them with its own product's policy through the same `revokeGate` the revoke path uses - which
  * is what keeps a log_only product, or a partial refund under `full_refund_only`, granting exactly as
  * it did before any refund was recorded.
+ *
+ * An order with `lines` is revoked only when none of its lines is left standing.
  */
 function refundVerdict(
   snapshot: GuardSnapshot,
   policy: RevokePolicy,
+  lines?: OrderLine[],
 ): RefundVerdict {
-  const deciding = snapshot.refunds.find(
-    (facts) => revokeGate(policy, facts) === 'revoke',
-  )
+  const standing = lines && standingLines(lines, snapshot.refunds)
+  const deciding = lines
+    ? standing?.length === 0
+      ? (snapshot.refunds.find((facts) => endsOrder(lines, facts)) ??
+        snapshot.refunds.at(-1))
+      : undefined
+    : snapshot.refunds.find((facts) => revokeGate(policy, facts) === 'revoke')
   if (snapshot.status === 'revoked') {
     const facts = deciding ?? snapshot.refunds.at(-1)
     return {
@@ -1024,7 +1160,7 @@ function refundVerdict(
       facts: deciding,
       trigger: deciding.event_type,
     }
-  return { revoked: false }
+  return standing ? { revoked: false, standing } : { revoked: false }
 }
 
 /**
@@ -1051,6 +1187,9 @@ async function guardPromote(
   )
 }
 
+/** Why a grant skips one team of an order and goes on to the next. */
+const LINE_ENDED = 'line_ended'
+
 /**
  * The precondition of every grant-side GitHub write: this transaction has not been revoked.
  *
@@ -1066,16 +1205,24 @@ async function guardPromote(
  * The verdict is promoted to the guard's `revoked` status HERE, inside the attempt's own step, for two
  * reasons: the refusal costs no step of its own, so the shape of a grant does not move; and the facts
  * travel back with the skip, so the caller announces the refusal without reading the guard again.
+ *
+ * On an order with lines the refusal can be for this team alone: `LINE_ENDED` when every product that
+ * gives it has been refunded and others still stand.
  */
 function revokedBeforeWrite(
   adapter: string,
   event: NormalizedEvent,
   policy: RevokePolicy,
-): SkipHook<Revocation> {
+  lines: OrderLine[] | undefined,
+  slug: string,
+): SkipHook<Revocation | typeof LINE_ENDED> {
   return async (env) => {
     const guard = claimGuard(env, adapter, event.transaction_id)
-    const verdict = refundVerdict(await guard.snapshot(), policy)
-    if (!verdict.revoked) return null
+    const verdict = refundVerdict(await guard.snapshot(), policy, lines)
+    if (!verdict.revoked)
+      return verdict.standing && !teamsOf(verdict.standing).includes(slug)
+        ? LINE_ENDED
+        : null
     return {
       trigger: verdict.trigger,
       sequence: verdict.alreadyMarked
@@ -1098,7 +1245,6 @@ async function abandonRevokedGrant(
   origin: GrantOrigin | undefined,
   adapter: string,
   event: NormalizedEvent,
-  map: ProductTeamMap,
   sink: EventSink,
   teams: string[],
   username: string,
@@ -1138,7 +1284,6 @@ async function abandonRevokedGrant(
       origin,
       adapter,
       event,
-      map,
       sink,
       username,
       grantedTeams,
@@ -1152,16 +1297,7 @@ async function abandonRevokedGrant(
     // need settling is the ledger entry registered before the first write - and the claim token, which
     // is a 30-day bearer credential for a purchase that is now dead. The guard refuses it either way;
     // deleting it is what stops it being read at all.
-    await settleUncommittedGrant(
-      step,
-      env,
-      org,
-      origin,
-      adapter,
-      event,
-      map,
-      sink,
-    )
+    await settleUncommittedGrant(step, env, org, origin, adapter, event, sink)
     await consumeClaim(step, env, adapter, event.transaction_id)
   }
   if (fromClaim)
@@ -1244,20 +1380,32 @@ async function recordClaimError(
     )) as Record<string, unknown> | null
     if (!claim) return false
     claim.last_error = message
-    // KV has no in-place update; re-put must restate the TTL. Preserve the ORIGINAL expiry anchored at
-    // creation - never reset to a fresh 30 days, or repeated failures would extend the
-    // token indefinitely. Floor at the KV minimum; fall back to a full window for legacy records.
-    const expiresAt =
-      typeof claim.expires_at === 'number' ? claim.expires_at : null
-    const ttl = expiresAt
-      ? Math.max(KV_MIN_TTL_SEC, expiresAt - Math.floor(Date.now() / 1000))
-      : CLAIM_TTL_SEC
-    await env.ENTITLEMENTS.put(claimKey(token), JSON.stringify(claim), {
-      expirationTtl: ttl,
-    })
+    await rewriteClaim(env, token, claim)
     return true
   })
 }
+
+/**
+ * Put a changed claim record back. KV has no in-place update; re-put must restate the TTL. Preserve the
+ * ORIGINAL expiry anchored at creation - never reset to a fresh 30 days, or repeated rewrites would
+ * extend the token indefinitely. Floor at the KV minimum; fall back to a full window for legacy records.
+ */
+async function rewriteClaim(
+  env: CloudflareBindings,
+  token: string,
+  claim: Record<string, unknown>,
+): Promise<void> {
+  await env.ENTITLEMENTS.put(claimKey(token), JSON.stringify(claim), {
+    expirationTtl:
+      typeof claim.expires_at === 'number' && claim.expires_at
+        ? ttlUntil(claim.expires_at * 1000)
+        : CLAIM_TTL_SEC,
+  })
+}
+
+/** The TTL, in seconds, that expires a rewritten KV record at `expiresAtMs`, no lower than KV allows. */
+const ttlUntil = (expiresAtMs: number): number =>
+  Math.max(KV_MIN_TTL_SEC, Math.floor((expiresAtMs - Date.now()) / 1000))
 
 // --- revoke -----------------------------------------------------------------
 
@@ -1314,7 +1462,13 @@ async function revokePendingClaim(
     // that checks; a grant that has is handed back so the caller judges the refund by what it sold.
     const policy = resolveProductConfig(map, adapter, event.product_id)
       .revoke_policy ?? { mode: 'log_only' }
-    if (revokeGate(policy, event) === 'revoke') {
+    // A refund that names neither its product nor the whole payment may be of one product in an order of
+    // several, which must not take the others with it, so it is left for the grant to judge.
+    const ofUnknownPart =
+      event.event_type === 'refund' &&
+      event.is_full_refund !== true &&
+      !event.product_id
+    if (!ofUnknownPart && revokeGate(policy, event) === 'revoke') {
       log('warn', 'revoke: grant record absent, tombstoning transaction', {
         transaction_id: txn,
         has_buyer_email: Boolean(event.buyer_email), // never log raw PII
@@ -1349,6 +1503,8 @@ async function revokePendingClaim(
   const claim = (claimJson === null ? null : JSON.parse(claimJson)) as {
     product_id?: string
     teams?: string[]
+    lines?: OrderLine[]
+    expires_at?: number
   } | null
 
   if (!claim) {
@@ -1365,9 +1521,30 @@ async function revokePendingClaim(
     return null
   }
 
-  const policy = resolveProductConfig(map, adapter, claim.product_id ?? '')
-    .revoke_policy ?? { mode: 'log_only' }
-  const gate = revokeGate(policy, event)
+  if (claim.lines) {
+    const { standing, ended } = await linesAfterRefunds(
+      step,
+      env,
+      adapter,
+      event,
+      claim.lines,
+    )
+    if (standing.length > 0) {
+      // The rest of the order is still theirs to claim. The guard already leaves the ended lines out of
+      // the grant; this keeps the record of what the claim gives true.
+      if (ended)
+        await step.do(`claim-lines:${adapter}:${txn}`, async () => {
+          await rewriteClaim(env, token, { ...claim, teams: teamsOf(standing) })
+          return true
+        })
+      return null
+    }
+  }
+  const policy = (claim.lines
+    ? orderConfig(claim.lines)
+    : resolveProductConfig(map, adapter, claim.product_id ?? '')
+  ).revoke_policy ?? { mode: 'log_only' }
+  const gate = claim.lines ? 'revoke' : revokeGate(policy, event)
 
   if (gate === 'log_only') {
     // `log_only` means log only, and a pending claim is no exception. The seller asked for a refund
@@ -1515,9 +1692,34 @@ async function runRevoke(
     teams: record.teams ?? [],
   }
 
+  if (record.lines) {
+    const { standing, ended } = await linesAfterRefunds(
+      step,
+      env,
+      adapter,
+      event,
+      record.lines,
+    )
+    if (standing.length > 0) {
+      if (ended)
+        await withdrawEndedLines(
+          step,
+          env,
+          org,
+          origin,
+          adapter,
+          event,
+          sink,
+          record,
+          standing,
+          event.event_type,
+        )
+      return
+    }
+  }
   const config = resolveProductConfig(map, adapter, record.product_id)
   const policy = config.revoke_policy ?? { mode: 'log_only' }
-  const gate = revokeGate(policy, event)
+  const gate = record.lines ? 'revoke' : revokeGate(policy, event)
 
   if (gate === 'log_only') {
     log('info', 'revoke skipped: log_only', {
@@ -1544,7 +1746,6 @@ async function runRevoke(
     origin,
     adapter,
     event,
-    map,
     sink,
     record.github_username,
     record.teams ?? [],
@@ -1575,7 +1776,6 @@ async function withdrawAccess(
   origin: GrantOrigin | undefined,
   adapter: string,
   event: NormalizedEvent,
-  map: ProductTeamMap,
   sink: EventSink,
   username: string,
   teams: string[],
@@ -1624,7 +1824,7 @@ async function withdrawAccess(
     })
   }
 
-  await removeMemberships(step, env, org, map, event, username, {
+  await removeMemberships(step, env, org, event, username, {
     remove: teams.filter((slug) => !kept.includes(slug)),
     kept,
     entitled,
@@ -1662,6 +1862,118 @@ async function withdrawAccess(
     ...(kept.length > 0 ? { kept_teams: kept } : {}),
     ...triggerField,
     ...(sequence !== undefined ? { sequence } : {}),
+  })
+}
+
+/**
+ * Which lines of an order still stand after every refund the guard has recorded, this one included, and
+ * whether any has ended. Read from all of them and not from this event alone, so an earlier refund whose
+ * withdrawal never finished is finished here.
+ */
+async function linesAfterRefunds(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  adapter: string,
+  event: NormalizedEvent,
+  lines: OrderLine[],
+): Promise<{ standing: OrderLine[]; ended: boolean }> {
+  const { refunds } = await guardSnapshot(
+    step,
+    env,
+    'claim-guard-lines',
+    adapter,
+    event,
+  )
+  const standing = standingLines(lines, refunds)
+  const ended = standing.length < lines.length
+  if (!ended)
+    log('info', 'revoke skipped: the refund names no product of the order', {
+      transaction_id: event.transaction_id,
+    })
+  return { standing, ended }
+}
+
+/**
+ * Withdraw what the ended lines of an order gave, and leave the lines in `standing` as they are. A team
+ * that a standing line of this order or another purchase still gives is kept. Run again, it finds
+ * nothing in place to withdraw, so it makes no GitHub call and sends no event.
+ *
+ * `access.revoked` names only the withdrawn teams and carries no `sequence`: the transaction has not been
+ * revoked, and a consumer must not read this as the state of the whole purchase.
+ */
+async function withdrawEndedLines(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  org: string,
+  origin: GrantOrigin | undefined,
+  adapter: string,
+  event: NormalizedEvent,
+  sink: EventSink,
+  grant: Pick<GrantRecord, 'github_username' | 'teams' | 'product_id'>,
+  standing: OrderLine[],
+  trigger: string,
+): Promise<void> {
+  const txn = event.transaction_id
+  const username = grant.github_username
+  const standingTeams = teamsOf(standing)
+  const ended = grant.teams.filter((slug) => !standingTeams.includes(slug))
+  const answerJson = await step.do(
+    `buyer-ledger-end-lines:${adapter}:${txn}`,
+    async () =>
+      JSON.stringify(
+        await buyerLedger(env, username).endLines(
+          ledgerKey(adapter, txn),
+          standing.map((line) => line.id),
+          ended,
+        ),
+      ),
+  )
+  const { entitled, kept, owed } = JSON.parse(answerJson) as LedgerAnswer & {
+    owed: string[]
+  }
+  const teams = [...new Set([...ended, ...owed])]
+  if (teams.length === 0) return
+  const remove = teams.filter((slug) => !kept.includes(slug))
+  if (remove.length > 0)
+    await removeMemberships(step, env, org, event, username, {
+      remove,
+      kept,
+      entitled,
+      labelPrefix: '',
+      abort: degradedTokenAbort(
+        step,
+        org,
+        origin,
+        sink,
+        event,
+        username,
+        teams,
+        { trigger },
+      ),
+    })
+
+  // Only now, with the teams gone, does the grant stop naming them: a withdrawal that failed above leaves
+  // them there for the next refund event to find.
+  await step.do(`grant-lines:${adapter}:${txn}`, async () => {
+    const guard = claimGuard(env, adapter, txn)
+    const left = await guard.dropTeams(teams)
+    if (left === null) return false
+    await env.ENTITLEMENTS.put(grantKey(adapter, txn), JSON.stringify(left), {
+      expirationTtl: ttlUntil(copyExpiresAt(left)),
+    })
+    // A full refund running beside this one deletes the record, and marks the guard first. If that
+    // happened before the write above, the write brought the record back.
+    if ((await guard.status()) === 'revoked')
+      await env.ENTITLEMENTS.delete(grantKey(adapter, txn))
+    return true
+  })
+
+  await emitEvent(step, org, origin, sink, 'access.revoked', event, {
+    product_id: grant.product_id || event.product_id,
+    github_username: username,
+    teams,
+    ...(kept.length > 0 ? { kept_teams: kept } : {}),
+    trigger,
   })
 }
 
@@ -1768,7 +2080,6 @@ async function removeMemberships(
   step: WorkflowStep,
   env: CloudflareBindings,
   org: string,
-  map: ProductTeamMap,
   event: NormalizedEvent,
   username: string,
   plan: {
@@ -1790,6 +2101,10 @@ async function removeMemberships(
       (e) => github.removeTeamMembership(e, org, slug, username),
     )
     if (isDegradedToken(del)) await abort(`team-del:${slug}`, del.status)
+    if (del.status !== 204 && del.status !== 404)
+      throw new NonRetryableError(
+        `team-del:${slug}: GitHub answered ${del.status}`,
+      )
   }
 
   // Cancel the pending org invitation for this user. Paginate past the 100/page cap: with >100 pending
@@ -1858,7 +2173,13 @@ async function removeMemberships(
         env,
         `${p}invite-reissue:${slug}:${username}`,
         (e) => github.addTeamMembership(e, org, slug, username),
+        // Another refund may have ended what gives this team since the ledger was asked.
+        async (e) =>
+          (await buyerLedger(e, username).entitledTeams()).includes(slug)
+            ? null
+            : true,
       )
+      if (isSkipped(put)) continue
       if (isDegradedToken(put))
         await abort(`invite-reissue:${slug}`, put.status)
       if (put.status !== 200 && put.status !== 201) {
@@ -1875,33 +2196,90 @@ async function removeMemberships(
     }
   }
 
-  // Reconcile org membership against LIVE state: drop org membership only if the user is in no
-  // product team anymore (they may hold other entitlements). Never a KV scan.
-  let stillInATeam = false
-  for (const slug of collectAllTeams(map)) {
-    const m = await ghStep(
+  // The buyer leaves the organization only when nothing says they belong in it: no live purchase in the
+  // ledger, then no team GitHub names. The ledger is asked again inside the removal itself, because a
+  // grant that has registered since is about to write a team.
+  if (entitled.length > 0) return
+  const left = await inNoTeam(step, env, org, event, username, p, abort)
+  if (!left) return
+  const orgDel = await ghStep(
+    step,
+    env,
+    `${p}org-del:${username}`,
+    (e) => github.removeOrgMembership(e, org, username),
+    async (e) =>
+      (await buyerLedger(e, username).entitledTeams()).length > 0 ? true : null,
+  )
+  if (isSkipped(orgDel)) return
+  if (isDegradedToken(orgDel)) await abort(`org-del`, orgDel.status)
+  // 204: taken out. 404: was not in, as when an invitation never accepted was cancelled above.
+  if (orgDel.status === 204 || orgDel.status === 404)
+    await forgetClaimedLogin(step, env, event, username, p)
+}
+
+/**
+ * Whether GitHub says the login is in none of the organization's teams, teams this worker never granted
+ * included. One read answers it. When GitHub refuses the token that read, each team is checked instead,
+ * and a token that may not do that either stops the withdrawal. Any answer that does not settle it is
+ * false: nobody leaves the organization on a read that said nothing.
+ */
+async function inNoTeam(
+  step: WorkflowStep,
+  env: CloudflareBindings,
+  org: string,
+  event: NormalizedEvent,
+  username: string,
+  labelPrefix: string,
+  abort: (phase: string, status: number) => Promise<never>,
+): Promise<boolean> {
+  const p = labelPrefix
+  const cannotTell = (detail: string): false => {
+    log('warn', 'revoke: could not tell which teams are left, nobody removed', {
+      transaction_id: event.transaction_id,
+      detail,
+    })
+    return false
+  }
+
+  const read = await ghStep(step, env, `${p}org-teams`, (e) =>
+    github.teamsOfLogin(e, org, username),
+  )
+  const answer = readTeamsAnswer(read, username)
+  if (answer === 'in-a-team') return false
+  if (answer === 'in-no-team') return true
+  if (answer === 'unreadable') return cannotTell('unreadable answer')
+
+  const slugs: string[] = []
+  for (let page = 1; ; page++) {
+    if (page > TEAM_PAGE_CAP) return cannotTell('too many teams to check')
+    const list = await ghStep(step, env, `${p}org-teams-list#${page}`, (e) =>
+      github.listTeams(e, org, page),
+    )
+    if (isDegradedToken(list)) await abort('org-teams-list', list.status)
+    if (list.status !== 200 || !Array.isArray(list.json))
+      return cannotTell(`team list answered ${list.status}`)
+    const teams = list.json as Array<{ slug?: string }>
+    if (!teams.every(({ slug }) => typeof slug === 'string'))
+      return cannotTell('unreadable team list')
+    slugs.push(...teams.map(({ slug }) => slug as string))
+    if (teams.length < TEAM_PAGE_SIZE) break
+  }
+  // The organization sells through its teams, so a list with none is a token that cannot see them.
+  if (slugs.length === 0) return cannotTell('no team listed')
+  for (const slug of slugs) {
+    const membership = await ghStep(
       step,
       env,
       `${p}team-check:${slug}:${username}`,
       (e) => github.getTeamMembership(e, org, slug, username),
     )
-    // 401/403 answer NOTHING and must never be read as "not in a team" - doing so would drop org
-    // membership from a buyer who still holds other entitlements, on the strength of a read that never
-    // happened. Those two are excluded here; every other non-200 status still falls through as "not in
-    // this team", which is right for the 404 that GitHub actually returns and is the deliberate limit of
-    // this check - it is auth-complete, not status-complete.
-    if (isDegradedToken(m)) await abort(`team-check:${slug}`, m.status)
-    if (m.status === 200) {
-      stillInATeam = true
-      break
-    }
+    if (isDegradedToken(membership))
+      await abort(`team-check:${slug}`, membership.status)
+    if (membership.status === 200) return false
+    if (membership.status !== 404)
+      return cannotTell(`team-check answered ${membership.status}`)
   }
-  if (!stillInATeam) {
-    const orgDel = await ghStep(step, env, `${p}org-del:${username}`, (e) =>
-      github.removeOrgMembership(e, org, username),
-    )
-    if (isDegradedToken(orgDel)) await abort(`org-del`, orgDel.status)
-  }
+  return true
 }
 
 /**
@@ -1910,11 +2288,11 @@ async function removeMemberships(
  * remaining entry backs it, through the same mechanics as a revoke. The withdrawal is announced as
  * `access.revoked` on THIS transaction, naming exactly the withdrawn teams, with no `trigger` and no
  * `sequence` (this transaction's guard never moved to `revoked`). Nothing is withdrawn merely because
- * the ledger does not back it: without a recorded debt there is nothing to settle.
+ * the ledger does not back it: without a recorded debt there is nothing to settle, except what the grant
+ * itself hands in as `undo`, teams it wrote and will never record.
  *
  * Runs after the step that ended the grant. A handle that never reached registration has no entry; a
- * transaction whose guard says `granted` did commit, and an error thrown after its commit ends the
- * instance, not the grant, so its entry is left alone.
+ * transaction that committed stays out of this cleanup, even if a refund later marked it revoked.
  */
 async function settleUncommittedGrant(
   step: WorkflowStep,
@@ -1923,8 +2301,8 @@ async function settleUncommittedGrant(
   origin: GrantOrigin | undefined,
   adapter: string,
   event: NormalizedEvent,
-  map: ProductTeamMap,
   sink: EventSink,
+  undo: string[] = [],
 ): Promise<void> {
   const username = event.github_username
   if (!isValidGithubUsername(username)) return
@@ -1933,25 +2311,27 @@ async function settleUncommittedGrant(
     `buyer-ledger-release:${adapter}:${txn}`,
     async () =>
       JSON.stringify(
-        (await claimGuard(env, adapter, txn).status()) === 'granted'
-          ? { owed: [], entitled: [] }
+        (await claimGuard(env, adapter, txn).hasCommitted())
+          ? null
           : await buyerLedger(env, username).releaseGrant(
               ledgerKey(adapter, txn),
+              undo,
             ),
       ),
   )
-  const { owed, entitled } = JSON.parse(settledJson) as {
+  const settled = JSON.parse(settledJson) as {
     owed: string[]
     entitled: string[]
-  }
-  if (owed.length === 0) return
+  } | null
+  if (settled === null || settled.owed.length === 0) return
+  const { owed, entitled } = settled
 
   log(
     'warn',
-    'grant ended without committing: withdrawing teams a revoke kept on its account',
+    'grant ended without committing: withdrawing teams no purchase gives',
     { transaction_id: txn, teams: owed },
   )
-  await removeMemberships(step, env, org, map, event, username, {
+  await removeMemberships(step, env, org, event, username, {
     remove: owed,
     kept: [],
     entitled,
@@ -2217,11 +2597,46 @@ export async function executeAccessWorkflow(
     )
   }
 
-  const config = resolveProductConfig(map, adapter, event.product_id)
+  // An order whose lines cannot be read ends ERRORED too, so a paid order that gave nothing shows on the
+  // dashboard as well as in the event and on the buyer's link.
+  if (event.event_type === 'payment_success' && event.lines === null) {
+    await writeSessionAlias(step, env, adapter, event)
+    await terminalFailure(
+      step,
+      env,
+      org,
+      origin,
+      adapter,
+      event,
+      sink,
+      [],
+      event.github_username,
+      'unreadable_lines',
+      'the payment lists products that cannot be read',
+      false,
+      Boolean(params.from_claim),
+    )
+    throw new NonRetryableError(
+      'unreadable lines: nothing was granted for a paid order',
+    )
+  }
+
+  const lines = event.lines
+    ? orderLines(event.lines, appConfig.lineTeams)
+    : undefined
+  const config = lines
+    ? orderConfig(lines)
+    : resolveProductConfig(map, adapter, event.product_id)
   const revokeProgress: RevokeProgress = { holder: null }
+  // Keep successful team additions visible if a later grant step throws.
+  const writtenTeams: string[] = []
 
   try {
     if (event.event_type === 'payment_success') {
+      // Put on the event itself, so whatever ends this grant, the catch below included, settles the
+      // ledger of the login it was given to.
+      const recalled = await rememberedLogin(step, env, adapter, event)
+      if (recalled !== null) event = { ...event, github_username: recalled }
       await runGrant(
         step,
         env,
@@ -2230,9 +2645,11 @@ export async function executeAccessWorkflow(
         adapter,
         event,
         config,
-        map,
         sink,
         Boolean(params.from_claim),
+        lines,
+        recalled !== null,
+        writtenTeams,
       )
     } else {
       // runRevoke resolves its own product config from the grant record's product_id - the event's
@@ -2292,8 +2709,8 @@ export async function executeAccessWorkflow(
         origin,
         adapter,
         event,
-        map,
         sink,
+        lines ? writtenTeams : [],
       )
     } else if (!failureAlreadyReported.has(err as object)) {
       // A revoke that died the same way: the buyer may still hold access, so the seller has to hear

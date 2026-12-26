@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: GitHub answers which teams a login is in.
 
 import {
   env as testEnv,
@@ -9,6 +10,7 @@ import {
 import { NonRetryableError } from 'cloudflare:workflows'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { makeStep } from './helpers'
+import { answerRead } from './fixtures/github'
 import {
   executeAccessWorkflow,
   type AccessFailedReason,
@@ -92,14 +94,18 @@ type Reply = {
   headers?: Record<string, string>
 }
 
-function mockFetch(handler: (method: string, path: string) => Reply) {
+/** `read` answers the reads `answerRead` covers, by default as a GitHub that names no team left. */
+function mockFetch(
+  handler: (method: string, path: string) => Reply,
+  read: (path: string, init: unknown) => Reply | null = answerRead,
+) {
   return vi
     .spyOn(globalThis, 'fetch')
     .mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : (input as Request).url
       const path = url.replace('https://api.github.com', '')
       const method = ((init as RequestInit)?.method ?? 'GET').toUpperCase()
-      const r = handler(method, path)
+      const r = read(path, init) ?? handler(method, path)
       return new Response(
         r.body === undefined ? null : JSON.stringify(r.body),
         {
@@ -915,6 +921,7 @@ describe('AccessWorkflow - revoke', () => {
   describe('degraded GitHub token → revoke fails loudly, changes nothing', () => {
     // Where the token can die, and what has to succeed first to reach that phase. team-del and
     // team-check share a path and differ only by method (DELETE vs GET), which is what separates them.
+    // The teams are listed and checked one by one only once GitHub has refused the one-read check.
     const PHASES = [
       {
         phase: 'team-del',
@@ -932,9 +939,16 @@ describe('AccessWorkflow - revoke', () => {
         path: '/orgs/testorg/invitations/7',
       },
       {
+        phase: 'org-teams-list',
+        method: 'GET',
+        path: '/orgs/testorg/teams?per_page=100&page=1',
+        readRefused: true,
+      },
+      {
         phase: 'team-check',
         method: 'GET',
         path: '/orgs/testorg/teams/kit-pro/memberships/octocat',
+        readRefused: true,
       },
       {
         phase: 'org-del',
@@ -943,7 +957,7 @@ describe('AccessWorkflow - revoke', () => {
       },
     ]
 
-    for (const { phase, method, path } of PHASES) {
+    for (const { phase, method, path, readRefused } of PHASES) {
       for (const status of [401, 403]) {
         it(`${status} at ${phase} → grant + claim keys INTACT, no access.revoked, access.failed(github_token_degraded), instance throws`, async () => {
           const env = makeEnv()
@@ -954,31 +968,42 @@ describe('AccessWorkflow - revoke', () => {
           await env.ENTITLEMENTS.put('claim_txn:stripe:pi_1', 'tok_1')
           await env.ENTITLEMENTS.put('claim:tok_1', '{"adapter":"stripe"}')
 
-          mockFetch((m, p) => {
-            // The phase under test fails with the auth status; every earlier phase succeeds so the
-            // revoke actually reaches it.
-            if (m === method && p === path) return { status }
-            if (
-              m === 'DELETE' &&
-              p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
-            )
-              return { status: 204 }
-            if (
-              m === 'GET' &&
-              p === '/orgs/testorg/invitations?per_page=100&page=1'
-            )
-              return { status: 200, body: [{ id: 7, login: 'octocat' }] }
-            if (m === 'DELETE' && p === '/orgs/testorg/invitations/7')
-              return { status: 204 }
-            if (
-              m === 'GET' &&
-              p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
-            )
-              return { status: 404 }
-            if (m === 'DELETE' && p === '/orgs/testorg/memberships/octocat')
-              return { status: 204 }
-            return { status: 500 }
-          })
+          mockFetch(
+            (m, p) => {
+              // The phase under test fails with the auth status; every earlier phase succeeds so the
+              // revoke actually reaches it.
+              if (m === method && p === path) return { status }
+              if (
+                m === 'DELETE' &&
+                p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
+              )
+                return { status: 204 }
+              if (
+                m === 'GET' &&
+                p === '/orgs/testorg/invitations?per_page=100&page=1'
+              )
+                return { status: 200, body: [{ id: 7, login: 'octocat' }] }
+              if (m === 'DELETE' && p === '/orgs/testorg/invitations/7')
+                return { status: 204 }
+              if (
+                m === 'GET' &&
+                p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
+              )
+                return { status: 404 }
+              if (m === 'DELETE' && p === '/orgs/testorg/memberships/octocat')
+                return { status: 204 }
+              if (
+                m === 'GET' &&
+                p === '/orgs/testorg/teams?per_page=100&page=1'
+              )
+                return { status: 200, body: [{ slug: 'kit-pro' }] }
+              return { status: 500 }
+            },
+            (p, init) =>
+              readRefused && p === '/graphql'
+                ? { status }
+                : answerRead(p, init),
+          )
           const { step } = makeStep()
           const { events, sink } = recorder()
 
@@ -1032,25 +1057,30 @@ describe('AccessWorkflow - revoke', () => {
       const config = makeConfig()
       await env.ENTITLEMENTS.put('grant:stripe:pi_1', GRANT_RECORD)
       const calls: string[] = []
-      mockFetch((m, p) => {
-        calls.push(`${m} ${p}`)
-        if (
-          m === 'DELETE' &&
-          p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
-        )
-          return { status: 204 }
-        if (
-          m === 'GET' &&
-          p === '/orgs/testorg/invitations?per_page=100&page=1'
-        )
-          return { status: 200, body: [] }
-        if (
-          m === 'GET' &&
-          p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
-        )
-          return { status: 403 }
-        return { status: 500 }
-      })
+      mockFetch(
+        (m, p) => {
+          calls.push(`${m} ${p}`)
+          if (
+            m === 'DELETE' &&
+            p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
+          )
+            return { status: 204 }
+          if (
+            m === 'GET' &&
+            p === '/orgs/testorg/invitations?per_page=100&page=1'
+          )
+            return { status: 200, body: [] }
+          if (
+            m === 'GET' &&
+            p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
+          )
+            return { status: 403 }
+          if (m === 'GET' && p === '/orgs/testorg/teams?per_page=100&page=1')
+            return { status: 200, body: [{ slug: 'kit-pro' }] }
+          return { status: 500 }
+        },
+        (p) => (p === '/graphql' ? { status: 403 } : null),
+      )
       const { step } = makeStep()
       const { events, sink } = recorder()
 
@@ -1155,28 +1185,24 @@ describe('AccessWorkflow - revoke', () => {
     })
     await env.ENTITLEMENTS.put('grant:stripe:pi_1', GRANT_RECORD) // record teams = ['kit-pro']
     const calls: string[] = []
-    mockFetch((m, p) => {
-      calls.push(`${m} ${p}`)
-      if (
-        m === 'DELETE' &&
-        p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
-      )
-        return { status: 204 }
-      if (m === 'GET' && p === '/orgs/testorg/invitations?per_page=100&page=1')
-        return { status: 200, body: [] }
-      // Reconcile re-read: removed from kit-pro, but STILL active in kit-extra.
-      if (
-        m === 'GET' &&
-        p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
-      )
-        return { status: 404 }
-      if (
-        m === 'GET' &&
-        p === '/orgs/testorg/teams/kit-extra/memberships/octocat'
-      )
-        return { status: 200, body: { state: 'active' } }
-      return { status: 500 }
-    })
+    mockFetch(
+      (m, p) => {
+        calls.push(`${m} ${p}`)
+        if (
+          m === 'DELETE' &&
+          p === '/orgs/testorg/teams/kit-pro/memberships/octocat'
+        )
+          return { status: 204 }
+        if (
+          m === 'GET' &&
+          p === '/orgs/testorg/invitations?per_page=100&page=1'
+        )
+          return { status: 200, body: [] }
+        return { status: 500 }
+        // Reconcile re-read: removed from kit-pro, but STILL active in kit-extra.
+      },
+      (p, init) => answerRead(p, init, ['kit-extra:octocat']),
+    )
     const { step } = makeStep()
     const { events, sink } = recorder()
 

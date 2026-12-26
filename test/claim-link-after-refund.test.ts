@@ -3,6 +3,7 @@
 // Added by DOT-Empire on 2026-12-06: the claim link through a Stripe purchase, its claim, and its
 // refund or dispute.
 // Modified by DOT-Empire on 2026-12-12: the same walk for a Whop purchase.
+// Modified by DOT-Empire on 2026-12-26: GitHub answers which teams a login is in.
 
 import {
   env as testEnv,
@@ -27,6 +28,7 @@ import type {
   RevokePolicy,
 } from '../src/types'
 import { hmacHex, makeStep } from './helpers'
+import { answerRead } from './fixtures/github'
 import * as fx from './fixtures/stripe'
 import * as whopFx from './fixtures/whop'
 
@@ -110,6 +112,8 @@ function fakeGithub() {
     const team = /^\/orgs\/[^/]+\/teams\/([^/]+)\/memberships\/([^/]+)$/.exec(
       path,
     )
+    const read = answerRead(path, init, members)
+    if (read) return json(read.status, read.body)
     if (team) {
       const key = `${team[1]}:${team[2]}`
       if (method === 'PUT') {
