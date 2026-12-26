@@ -1,5 +1,6 @@
 <!-- Modified by DOT-Empire on 2026-12-06: the claim link's granted page names the account, and an ended page. -->
 <!-- Modified by DOT-Empire on 2026-12-21: the Stripe event lists name payment_intent.succeeded. -->
+<!-- Modified by DOT-Empire on 2026-12-26: the Stripe event lists name refund.created and refund.updated. -->
 
 # RepoAccess - Stripe setup and test guide (Core)
 
@@ -209,15 +210,18 @@ needs it. Open `/health` and confirm `{"status":"ok"}`.
    destination). The current flow takes the **events first**, then the destination type, then the URL:
    - **Payload style:** **Snapshot** (preselected), and leave the **API version** at its default. Set
      these before the events: changing the payload style clears the events already selected.
-   - **Events (select these five):** `checkout.session.completed`,
+   - **Events (select these seven):** `checkout.session.completed`,
      `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`,
-     `charge.dispute.created`. The second is for delayed payment methods such as bank debits and
+     `refund.created`, `refund.updated`, `charge.dispute.created`. The second is for delayed payment methods such as bank debits and
      vouchers: Stripe completes the checkout before that money arrives, and
      `checkout.session.async_payment_succeeded` is the event that grants those buyers once it does. The
      third grants a buyer who pays through your own payment form, with `product_id` in the
      PaymentIntent's metadata. On a Payment Link sale it grants nothing, and the worker's log says so,
-     because the checkout event makes the grant. If your webhook endpoint already exists without either
-     of these, add it in the Stripe dashboard, or the buyers it covers are never granted.
+     because the checkout event makes the grant. The two `refund` events take back one product of an order
+     that holds several ([setup-guide.md](setup-guide.md), "Orders that hold several products"); on any
+     other refund the worker acknowledges them and does nothing. If your webhook endpoint already exists
+     without one of these, add it in the Stripe dashboard, or the buyers it covers are never granted or
+     keep what you refunded.
    - **Destination type:** **Webhook endpoint**.
    - **Endpoint URL:** `https://<your-worker>.workers.dev/wh/stripe/<SECRET_PATH>`, where `<SECRET_PATH>`
      is a random hard-to-guess string you generate:
@@ -293,7 +297,7 @@ Run the three flows **in this order** - refund before the typo test, so each tes
    In this test the buyer also gets a GitHub email saying they were removed from the **organization**, which
    looks alarming and is not: they held exactly one product, so after losing its team they held nothing, and
    an org member with no team has no access anyway. **A refund revokes the refunded product, not the buyer.**
-   If they still hold another purchase, the worker sees them in that product's team and leaves their org
+   If they still hold another purchase, the worker keeps them in that product's team and leaves their org
    membership alone - so a customer who refunds one of two products keeps the other, and never gets the
    org-removal email at all. Full rules: [setup-guide.md](setup-guide.md), "What a revoke actually removes".
 
@@ -398,9 +402,9 @@ prove a setup is a decision you make deliberately, not one a script walks you in
 Stripe keeps test and live data apart, so nothing you built in a sandbox exists in live mode. **The
 steps are the ones you already did**, and you already know how to do them - only now in the live
 dashboard: create the product, create the Payment Link (with the same GitHub-handle field and the same
-redirect), and add the webhook endpoint (same worker URL, same five events -
+redirect), and add the webhook endpoint (same worker URL, same seven events -
 `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`,
-`charge.refunded`, `charge.dispute.created`).
+`charge.refunded`, `refund.created`, `refund.updated`, `charge.dispute.created`).
 
 The labels are not necessarily the ones section 4 names, because those are the sandbox ones. The three
 actions are the same three, in the same order.

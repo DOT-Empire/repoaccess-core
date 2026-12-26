@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-21: the Stripe event lists name payment_intent.succeeded.
+// Modified by DOT-Empire on 2026-12-26: the Stripe event lists name refund.created and refund.updated.
 
 // Setup-wizard DRIVER. A zero-dependency Node build script - NOT worker code, and not shipped in the
 // npm package (it is part of the clone, like scripts/wizard.mjs).
@@ -343,7 +344,7 @@ const webhookSecret = (
 ) => `Create the webhook: **Developers -> Webhooks (Event destinations) -> Add destination**. Stripe's current flow takes the payload style and the EVENTS FIRST, then the destination type, then the endpoint:
 
 - **Payload style:** **Snapshot** (preselected), and leave the **API version** at its default. Set these before the events: changing the payload style clears the events already selected.
-- Events - send exactly these five: \`checkout.session.completed\`, \`checkout.session.async_payment_succeeded\`, \`payment_intent.succeeded\`, \`charge.refunded\`, \`charge.dispute.created\`.
+- Events - send exactly these seven: \`checkout.session.completed\`, \`checkout.session.async_payment_succeeded\`, \`payment_intent.succeeded\`, \`charge.refunded\`, \`refund.created\`, \`refund.updated\`, \`charge.dispute.created\`.
 - **Destination type:** **Webhook endpoint**.
 - **Configure destination -> Endpoint URL:** \`https://YOUR-WORKER-URL/wh/stripe/YOUR-SECRET-PATH\` _(I generated the path - obscurity only, the worker doesn't validate it)_.
 
@@ -1848,7 +1849,7 @@ const RECOVERY = {
     },
     {
       when: 'wrong events selected',
-      text: 'Send exactly these five: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`, `charge.dispute.created`. Fewer, and buyers who pay with a delayed method (a bank debit or a voucher) or through your own payment form are never granted, or refunds and chargebacks never reach the worker; more is just noise it does not act on.',
+      text: 'Send exactly these seven: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`, `refund.created`, `refund.updated`, `charge.dispute.created`. Fewer, and buyers who pay with a delayed method (a bank debit or a voucher) or through your own payment form are never granted, or refunds and chargebacks never reach the worker; more is just noise it does not act on.',
     },
     {
       when: 'the endpoint URL is wrong',
