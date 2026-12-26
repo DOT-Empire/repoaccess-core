@@ -34,6 +34,7 @@ afterEach(async () => {
 })
 
 const EMAIL = 'buyer@example.com'
+const HASH = '6a6c26195c3682faa816966af789717c3bfa834eee6c599d667d2b3429c27cfd'
 const PLUGIN = { product_id: 'prod_plugin' }
 const ADD_ON = { lines: 'invoice-page:4900' }
 const FULL = 24500
@@ -42,6 +43,11 @@ const from = (email: string, order: Record<string, string>) => ({
   ...order,
   email,
 })
+
+async function historicalLogin(login: string) {
+  await testEnv.ENTITLEMENTS.put(`buyer_history_of:${login}:${HASH}`, '1')
+  await testEnv.ENTITLEMENTS.put(`buyer_history_login:${HASH}`, login)
+}
 
 /** What the store holds about who claimed with which email. */
 async function remembered() {
@@ -124,16 +130,74 @@ describe('a purchase from an email that claimed before', () => {
   })
 })
 
+describe('a historical fill', () => {
+  it('supplies the login when no claim saved one', async () => {
+    fakeGithub({ teams: TEAMS })
+    await historicalLogin('octocat')
+    const worker = orderWorker()
+    await worker.stripeSends(paid(from(EMAIL, PLUGIN), 'pi_history'))
+    expect((await worker.openLink('pi_history')).view).toEqual({
+      kind: 'granted',
+      username: 'octocat',
+    })
+  })
+
+  it('stays behind a concurrent claim when KV still answers that the claim key is absent', async () => {
+    fakeGithub({ teams: TEAMS, users: ['oldcat', 'octocat'] })
+    const worker = orderWorker()
+    await worker.buys(from(EMAIL, PLUGIN), 'pi_claim')
+    await historicalLogin('oldcat')
+    expect(await testEnv.ENTITLEMENTS.get(`buyer_login:${HASH}`)).toBe('octocat')
+    expect(await testEnv.ENTITLEMENTS.get(`buyer_of:octocat:${HASH}`)).toBe('1')
+
+    // Model a region still serving the earlier KV miss for this key.
+    await testEnv.ENTITLEMENTS.delete(`buyer_login:${HASH}`)
+    await worker.stripeSends(paid(from(EMAIL, ADD_ON), 'pi_next'))
+    expect((await worker.openLink('pi_next')).claim).not.toBeNull()
+    expect(worker.events).not.toContainEqual(expect.objectContaining({
+      github_username: 'oldcat',
+    }))
+  })
+
+  it('clears the historical index and ignores an in-flight fill after a logout', async () => {
+    fakeGithub({ teams: TEAMS })
+    await historicalLogin('octocat')
+    const worker = orderWorker()
+    await worker.stripeSends(
+      paid(from(EMAIL, PLUGIN), 'pi_history'),
+      chargeRefunded(FULL, 'pi_history'),
+    )
+    expect(await testEnv.ENTITLEMENTS.get(`buyer_history_login:${HASH}`)).toBeNull()
+    expect(await testEnv.ENTITLEMENTS.get(`buyer_history_of:octocat:${HASH}`)).toBeNull()
+
+    await historicalLogin('octocat')
+    // Model a region still serving the earlier KV miss for the logout marker.
+    await testEnv.ENTITLEMENTS.delete('buyer_history_left:octocat')
+    await worker.stripeSends(paid(from(EMAIL, ADD_ON), 'pi_next'))
+    expect((await worker.openLink('pi_next')).claim).not.toBeNull()
+  })
+
+  it('asks again when a later claiming login leaves even if earlier history has another login', async () => {
+    fakeGithub({ teams: TEAMS, users: ['oldcat', 'octocat'] })
+    const worker = orderWorker()
+    await worker.buys(from(EMAIL, PLUGIN), 'pi_claim')
+    await historicalLogin('oldcat')
+    await worker.stripeSends(
+      chargeRefunded(FULL, 'pi_claim'),
+      paid(from(EMAIL, ADD_ON), 'pi_next'),
+    )
+    expect((await worker.openLink('pi_next')).claim).not.toBeNull()
+    expect(await testEnv.ENTITLEMENTS.get(`buyer_of:octocat:${HASH}`)).toBeNull()
+  })
+})
+
 describe('what the worker remembers', () => {
   it('is the login under a hash of the email, found from either side, for good', async () => {
     fakeGithub({ teams: TEAMS })
     await orderWorker().buys(from(EMAIL, PLUGIN))
-    // The SHA-256 of `buyer@example.com`. The site fills in earlier buyers under these same two keys.
-    const hash =
-      '6a6c26195c3682faa816966af789717c3bfa834eee6c599d667d2b3429c27cfd'
     expect(await remembered()).toEqual({
-      [`buyer_login:${hash}`]: { value: 'octocat', expiration: undefined },
-      [`buyer_of:octocat:${hash}`]: { value: '1', expiration: undefined },
+      [`buyer_login:${HASH}`]: { value: 'octocat', expiration: undefined },
+      [`buyer_of:octocat:${HASH}`]: { value: '1', expiration: undefined },
     })
   })
 
@@ -202,6 +266,8 @@ describe('what the worker remembers', () => {
 
     resume()
     await worker.execute(params, step)
-    expect(await remembered()).toEqual({})
+    expect(await remembered()).toEqual({
+      'buyer_history_left:octocat': { value: '1', expiration: undefined },
+    })
   })
 })

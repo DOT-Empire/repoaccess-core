@@ -2,9 +2,18 @@
 // Copyright (C) 2026 DOT-Empire
 // Added by DOT-Empire on 2026-12-26: which GitHub login claimed with which email.
 
-import { buyerLoginKey, buyerOfKey, buyerOfPrefix } from '../kv-keys'
+import {
+  buyerHistoryLeftKey,
+  buyerHistoryLoginKey,
+  buyerHistoryOfPrefix,
+  buyerLoginKey,
+  buyerOfKey,
+  buyerOfPrefix,
+  FORGOTTEN_BUYER_LOGIN,
+} from '../kv-keys'
 import { isValidGithubUsername } from '../username'
 import { sha256Hex } from '../workflow/workflow-id'
+import { buyerHistoryGuard } from './claim-guard'
 
 /** Null for an email that is absent or blank, so purchases with none never share an entry. */
 async function emailHash(email: string | null): Promise<string | null> {
@@ -20,7 +29,16 @@ export async function recallLogin(
   const hash = await emailHash(email)
   if (hash === null) return null
   const login = await env.ENTITLEMENTS.get(buyerLoginKey(hash))
-  return isValidGithubUsername(login) ? login : null
+  if (login !== null) return isValidGithubUsername(login) ? login : null
+  const history = await env.ENTITLEMENTS.get(buyerHistoryLoginKey(hash))
+  if (!isValidGithubUsername(history)) return null
+  // KV can still answer with a cached miss after a claim or a departure.
+  const [claimed, left, leftInKv] = await Promise.all([
+    buyerHistoryGuard(env, 'claimed', hash).hasBlockedBuyerHistory(),
+    buyerHistoryGuard(env, 'left', history).hasBlockedBuyerHistory(),
+    env.ENTITLEMENTS.get(buyerHistoryLeftKey(history)),
+  ])
+  return claimed || left || leftInKv !== null ? null : history
 }
 
 export async function rememberLogin(
@@ -30,6 +48,7 @@ export async function rememberLogin(
 ): Promise<void> {
   const hash = await emailHash(email)
   if (hash === null) return
+  await buyerHistoryGuard(env, 'claimed', hash).blockBuyerHistory()
   // The entry `forgetLogin` searches by goes first, so a login that can be recalled can be forgotten.
   await env.ENTITLEMENTS.put(buyerOfKey(login, hash), '1')
   await env.ENTITLEMENTS.put(buyerLoginKey(hash), login)
@@ -40,17 +59,37 @@ export async function forgetLogin(
   env: CloudflareBindings,
   login: string,
 ): Promise<void> {
-  const prefix = buyerOfPrefix(login)
+  // An apply already in flight can still write a historical entry after the index is cleared.
+  await buyerHistoryGuard(env, 'left', login).blockBuyerHistory()
+  await env.ENTITLEMENTS.put(buyerHistoryLeftKey(login), '1')
+  await forgetIndexed(
+    env.ENTITLEMENTS,
+    login,
+    buyerOfPrefix(login),
+    buyerLoginKey,
+    FORGOTTEN_BUYER_LOGIN,
+  )
+  await forgetIndexed(env.ENTITLEMENTS, login, buyerHistoryOfPrefix(login), buyerHistoryLoginKey)
+}
+
+async function forgetIndexed(
+  kv: KVNamespace,
+  login: string,
+  prefix: string,
+  keyForHash: (hash: string) => string,
+  forgotten?: string,
+): Promise<void> {
   let cursor: string | undefined
   do {
-    const page = await env.ENTITLEMENTS.list({ prefix, cursor })
+    const page = await kv.list({ prefix, cursor })
     for (const { name } of page.keys) {
-      const loginKey = buyerLoginKey(name.slice(prefix.length))
-      const held = await env.ENTITLEMENTS.get(loginKey)
-      // An entry this location cannot see yet reads as absent, and must go too.
-      if (held === null || held.toLowerCase() === login.toLowerCase())
-        await env.ENTITLEMENTS.delete(loginKey)
-      await env.ENTITLEMENTS.delete(name)
+      const key = keyForHash(name.slice(prefix.length))
+      const held = await kv.get(key)
+      if (held === null || held.toLowerCase() === login.toLowerCase()) {
+        if (forgotten === undefined) await kv.delete(key)
+        else await kv.put(key, forgotten)
+      }
+      await kv.delete(name)
     }
     cursor = page.list_complete ? undefined : page.cursor
   } while (cursor !== undefined)

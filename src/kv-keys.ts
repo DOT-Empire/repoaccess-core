@@ -73,3 +73,15 @@ export const buyerOfKey = (login: string, emailHash: string) =>
 
 export const buyerOfPrefix = (login: string) =>
   `buyer_of:${login.toLowerCase()}:`
+
+// The backfill writes these separate keys. A direct claim or a cleared direct login takes priority.
+export const buyerHistoryLoginKey = (emailHash: string) =>
+  `buyer_history_login:${emailHash}`
+
+export const buyerHistoryOfPrefix = (login: string) =>
+  `buyer_history_of:${login.toLowerCase()}:`
+
+export const buyerHistoryLeftKey = (login: string) =>
+  `buyer_history_left:${login.toLowerCase()}`
+
+export const FORGOTTEN_BUYER_LOGIN = '-'

@@ -70,11 +70,13 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * living in the class that already exists means the upgrade is a deploy: no new binding, no new class,
  * no migration for anyone who runs this worker.
  *
- * The two roles never share state. A ledger object carries `role: 'buyer_ledger'` and keeps its entries
+ * The roles never share state. A ledger object carries `role: 'buyer_ledger'` and keeps its entries
  * under `ledger:{adapter}:{transaction_id}`; a transaction object carries no role key (every object
  * written before the ledger existed is a transaction object) and never has a `ledger:` key. Every method
  * checks the role it is called under and throws on the wrong one, `alarm()` dispatches on it, and the
  * ledger's methods refuse an object that already holds transaction state.
+ * A historical-login guard carries only `role: 'buyer_login_history_blocked'`. Its name is under
+ * `buyer:history:`, where a valid GitHub login cannot collide with it. It has no alarm.
  *
  * An entry is REGISTERED by the grant after its entry check and before its first GitHub write, and it
  * counts from that moment, committed or not: a grant still in flight will write the team, so a refund
@@ -164,6 +166,7 @@ export interface LedgerEntry {
 
 const LEDGER_ROLE = 'buyer_ledger'
 const LEDGER_PREFIX = 'ledger:'
+const HISTORY_BLOCKED_ROLE = 'buyer_login_history_blocked'
 // When an entry with lines lapses, which is never. A date rather than no date at all, because the last
 // version of this worker reads a missing one as already lapsed, and it must still count the entry if the
 // worker is rolled back to it.
@@ -178,6 +181,19 @@ const TRANSACTION_KEYS = [
 ]
 
 export class ClaimGuard extends DurableObject {
+  async hasBlockedBuyerHistory(): Promise<boolean> {
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === HISTORY_BLOCKED_ROLE) return true
+    if (role !== undefined || (await this.ctx.storage.get(TRANSACTION_KEYS)).size > 0)
+      throw new Error('ClaimGuard: a history method was called on another guard')
+    return false
+  }
+
+  async blockBuyerHistory(): Promise<void> {
+    if (await this.hasBlockedBuyerHistory()) return
+    await this.ctx.storage.put('role', HISTORY_BLOCKED_ROLE)
+  }
+
   async acquire(): Promise<AcquireResult> {
     await this.asTransaction()
     const status = (await this.ctx.storage.get<GuardStatus>('status')) ?? 'idle'
@@ -342,7 +358,9 @@ export class ClaimGuard extends DurableObject {
    * A buyer's ledger has an expiry of its own, per entry (see `expireLedger`).
    */
   async alarm(): Promise<void> {
-    if (await this.isLedger()) return this.expireLedger()
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === HISTORY_BLOCKED_ROLE) return
+    if (role === LEDGER_ROLE) return this.expireLedger()
     if (await this.hasCommitted()) {
       const grant = await this.ctx.storage.get<GrantCopy>('grant')
       if (!grant) return
@@ -564,7 +582,10 @@ export class ClaimGuard extends DurableObject {
 
   /** Refuse to run a ledger method on an object that holds transaction state. */
   private async asLedger(): Promise<void> {
-    if (await this.isLedger()) return
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === LEDGER_ROLE) return
+    if (role === HISTORY_BLOCKED_ROLE)
+      throw new Error('ClaimGuard: a buyer-ledger method was called on a history guard')
     const held = await this.ctx.storage.get(TRANSACTION_KEYS)
     if (held.size > 0)
       throw new Error(
@@ -574,7 +595,10 @@ export class ClaimGuard extends DurableObject {
 
   /** Refuse to run a transaction method on a buyer's ledger. */
   private async asTransaction(): Promise<void> {
-    if (await this.isLedger())
+    const role = await this.ctx.storage.get<string>('role')
+    if (role === HISTORY_BLOCKED_ROLE)
+      throw new Error('ClaimGuard: a transaction method was called on a history guard')
+    if (role === LEDGER_ROLE)
       throw new Error(
         'ClaimGuard: a transaction method was called on a buyer ledger',
       )
@@ -681,6 +705,15 @@ export function claimGuard(
 export function buyerLedger(env: CloudflareBindings, username: string) {
   const ns = env.CLAIM_GUARD
   return ns.get(ns.idFromName(`buyer:${username.toLowerCase()}`))
+}
+
+export function buyerHistoryGuard(
+  env: CloudflareBindings,
+  kind: 'claimed' | 'left',
+  key: string,
+) {
+  const ns = env.CLAIM_GUARD
+  return ns.get(ns.idFromName(`buyer:history:${kind}:${key.toLowerCase()}`))
 }
 
 /** A transaction's key inside a buyer's ledger. */
