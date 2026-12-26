@@ -447,6 +447,7 @@ async function runGrant(
   lines: OrderLine[] | undefined,
   // The username is the one an earlier claim left, and the buyer typed nothing for this purchase.
   fromMemory: boolean,
+  writtenTeams: string[],
 ): Promise<void> {
   const username = event.github_username
   const policy = config.revoke_policy ?? { mode: 'log_only' }
@@ -573,9 +574,6 @@ async function runGrant(
   )
 
   const grantedTeams: string[] = []
-  // The teams this grant ADDED, as opposed to found already present. Only these can become a debt when
-  // this grant is revoked while another purchase keeps them (see `withdrawGrant`).
-  const writtenTeams: string[] = []
   // What a failure for good gives back. An order of several products can fail on one team after writing
   // another, with no grant record for a later refund to find, so its written teams would never be removed.
   const undo = lines ? writtenTeams : []
@@ -2103,6 +2101,10 @@ async function removeMemberships(
       (e) => github.removeTeamMembership(e, org, slug, username),
     )
     if (isDegradedToken(del)) await abort(`team-del:${slug}`, del.status)
+    if (del.status !== 204 && del.status !== 404)
+      throw new NonRetryableError(
+        `team-del:${slug}: GitHub answered ${del.status}`,
+      )
   }
 
   // Cancel the pending org invitation for this user. Paginate past the 100/page cap: with >100 pending
@@ -2290,8 +2292,7 @@ async function inNoTeam(
  * itself hands in as `undo`, teams it wrote and will never record.
  *
  * Runs after the step that ended the grant. A handle that never reached registration has no entry; a
- * transaction whose guard says `granted` did commit, and an error thrown after its commit ends the
- * instance, not the grant, so its entry is left alone.
+ * transaction that committed stays out of this cleanup, even if a refund later marked it revoked.
  */
 async function settleUncommittedGrant(
   step: WorkflowStep,
@@ -2310,21 +2311,20 @@ async function settleUncommittedGrant(
     `buyer-ledger-release:${adapter}:${txn}`,
     async () =>
       JSON.stringify(
-        (await claimGuard(env, adapter, txn).status()) === 'granted'
-          ? { owed: [], entitled: [] }
+        (await claimGuard(env, adapter, txn).hasCommitted())
+          ? null
           : await buyerLedger(env, username).releaseGrant(
               ledgerKey(adapter, txn),
+              undo,
             ),
       ),
   )
-  const { owed: debts, entitled } = JSON.parse(settledJson) as {
+  const settled = JSON.parse(settledJson) as {
     owed: string[]
     entitled: string[]
-  }
-  const owed = [
-    ...new Set([...debts, ...undo.filter((slug) => !entitled.includes(slug))]),
-  ]
-  if (owed.length === 0) return
+  } | null
+  if (settled === null || settled.owed.length === 0) return
+  const { owed, entitled } = settled
 
   log(
     'warn',
@@ -2628,6 +2628,8 @@ export async function executeAccessWorkflow(
     ? orderConfig(lines)
     : resolveProductConfig(map, adapter, event.product_id)
   const revokeProgress: RevokeProgress = { holder: null }
+  // Keep successful team additions visible if a later grant step throws.
+  const writtenTeams: string[] = []
 
   try {
     if (event.event_type === 'payment_success') {
@@ -2647,6 +2649,7 @@ export async function executeAccessWorkflow(
         Boolean(params.from_claim),
         lines,
         recalled !== null,
+        writtenTeams,
       )
     } else {
       // runRevoke resolves its own product config from the grant record's product_id - the event's
@@ -2699,7 +2702,16 @@ export async function executeAccessWorkflow(
         )
       }
       // The grant ended without committing: settle its place in the buyer's ledger.
-      await settleUncommittedGrant(step, env, org, origin, adapter, event, sink)
+      await settleUncommittedGrant(
+        step,
+        env,
+        org,
+        origin,
+        adapter,
+        event,
+        sink,
+        lines ? writtenTeams : [],
+      )
     } else if (!failureAlreadyReported.has(err as object)) {
       // A revoke that died the same way: the buyer may still hold access, so the seller has to hear
       // it. The handle and teams come from the grant record once it was resolved; before that the

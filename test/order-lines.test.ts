@@ -199,6 +199,35 @@ describe('a refund that names a product', () => {
     expect(gh.teamsOf('octocat')).toEqual(['addon-sales-stack', 'iagreed'])
   })
 
+  it('keeps a refunded team in the grant until GitHub confirms removal', async () => {
+    const invoiceMembership = `/orgs/${ORG}/teams/addon-invoice-page/memberships/octocat`
+    let refused = true
+    const gh = fakeGithub({
+      teams: TEAMS,
+      override: (method, path) =>
+        refused && method === 'DELETE' && path === invoiceMembership
+          ? { status: 422 }
+          : null,
+    })
+    const worker = orderWorker()
+    await worker.buys({ lines: THREE })
+    const grantKey = `grant:stripe:${TXN}`
+    const before = await testEnv.ENTITLEMENTS.get(grantKey, 'json')
+
+    expect(await worker.deliver(refund('invoice-page'))).toBe(200)
+    const withdrawal = worker.run()
+    await withdrawal.catch(() => {})
+    expect(await testEnv.ENTITLEMENTS.get(grantKey, 'json')).toEqual(before)
+    await expect(withdrawal).rejects.toThrow()
+
+    refused = false
+    await worker.stripeSends(chargeRefunded(4900))
+    expect(gh.teamsOf('octocat')).toEqual(['addon-sales-stack', 'iagreed'])
+    expect(await testEnv.ENTITLEMENTS.get(grantKey, 'json')).toMatchObject({
+      teams: ['iagreed', 'addon-sales-stack'],
+    })
+  })
+
   it('that arrives before the claim leaves the product out of it', async () => {
     const gh = fakeGithub({ teams: TEAMS })
     const worker = orderWorker()
@@ -268,6 +297,22 @@ describe('a refund that names a product', () => {
 })
 
 describe('what a refund that names no product ends', () => {
+  it('an unsuccessful unnamed full-amount attempt leaves all three products standing', async () => {
+    const gh = fakeGithub({ teams: TEAMS })
+    const worker = orderWorker()
+    await worker.buys({ lines: THREE })
+    for (const status of ['failed', 'canceled']) {
+      const notice = JSON.parse(refund(null, { type: 'refund.updated', status }))
+      notice.data.object.amount = 24500
+      await worker.stripeSends(JSON.stringify(notice))
+    }
+    expect(gh.teamsOf('octocat')).toEqual([
+      'addon-invoice-page',
+      'addon-sales-stack',
+      'iagreed',
+    ])
+  })
+
   it('a full refund ends every product and closes the link', async () => {
     const gh = fakeGithub({ teams: TEAMS })
     const worker = orderWorker()
@@ -561,4 +606,22 @@ describe('a team that does not exist', () => {
     })
     expect((await worker.openLink()).claim).not.toBeNull()
   })
+})
+
+it('withdraws the team already added when a later GitHub read exhausts retries', async () => {
+  const pluginMembership = `/orgs/${ORG}/teams/iagreed/memberships/octocat`
+  const invoiceMembership = `/orgs/${ORG}/teams/addon-invoice-page/memberships/octocat`
+  const gh = fakeGithub({
+    teams: TEAMS,
+    override: (method, path) =>
+      method === 'GET' && path === invoiceMembership ? { status: 503 } : null,
+  })
+  const worker = orderWorker()
+  await worker.stripeSends(paid({ lines: THREE }))
+  await worker.submitClaim()
+
+  await expect(worker.run()).rejects.toThrow()
+  expect(gh.calls).toContain(`PUT ${pluginMembership}`)
+  expect(gh.teamsOf('octocat')).toEqual([])
+  expect(await testEnv.ENTITLEMENTS.get(`grant:stripe:${TXN}`)).toBeNull()
 })

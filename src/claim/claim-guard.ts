@@ -499,12 +499,13 @@ export class ClaimGuard extends DurableObject {
 
   /**
    * A grant's end WITHOUT a commit. Remove transaction `key`'s entry and return, atomically:
-   *   - `owed`: the debts recorded on it that no remaining entry backs, which the grant must withdraw;
+   *   - `owed`: the debts and newly written teams no remaining entry backs, which the grant must withdraw;
    *   - `entitled`: every team the remaining entries entitle.
-   * A second call finds no entry and owes nothing. An object never registered into is not written.
+   * Newly written teams still backed by another entry become debts on those entries.
    */
   async releaseGrant(
     key: string,
+    undo: string[] = [],
   ): Promise<{ owed: string[]; entitled: string[] }> {
     await this.asLedger()
     const entryKey = LEDGER_PREFIX + key
@@ -516,7 +517,8 @@ export class ClaimGuard extends DurableObject {
       await this.ctx.storage.deleteAll()
     }
     const entitled = teamsOf(remaining.values())
-    const owed = (released?.owed ?? []).filter(
+    if (undo.length > 0 && remaining.size > 0) await this.recordDebts(undo)
+    const owed = [...new Set([...(released?.owed ?? []), ...undo])].filter(
       (slug) => !entitled.includes(slug),
     )
     return { owed, entitled }
@@ -594,7 +596,8 @@ export class ClaimGuard extends DurableObject {
   }
 
   /** Has this object ever committed a grant? `granted`, or `revoked` after `granted` (sequence 2+). */
-  private async hasCommitted(): Promise<boolean> {
+  async hasCommitted(): Promise<boolean> {
+    await this.asTransaction()
     const status = await this.currentStatus()
     if (status === 'granted') return true
     return status === 'revoked' && (await this.currentSequence()) >= 2
