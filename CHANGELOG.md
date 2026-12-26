@@ -38,7 +38,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/); versions fol
 - A sale in `claim` mode costs 15 Workflow steps and 7 KV writes, up from 13 and 5, because the worker now
   remembers the buyer. The free-plan figure for `claim` mode moves from about 200 to about 140 sales a day. A
   later sale to that buyer costs 9 steps and 2 writes. A refund that takes a buyer out of the organization
-  costs one step more.
+  costs one step more and one KV write to record the departure. Clearing the saved claim adds one KV write
+  and one delete per email. The free plan still carries about 140 `username` sales or 105 `claim` sales
+  per day if each sale is refunded.
 - A buyer leaves the organization after a refund only when no live purchase entitles them to a team and
   GitHub says they are in none, teams you added them to by hand included. Before, the worker looked only at
   the teams in your `productTeamMap`, so a buyer in any other team was removed. The check is one GitHub read
