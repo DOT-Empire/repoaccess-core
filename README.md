@@ -1,4 +1,5 @@
 <!-- Modified by DOT-Empire on 2026-12-21: the Stripe adapter's event list names payment_intent.succeeded. -->
+<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, and who leaves the organization. -->
 
 # RepoAccess by EdgeKits
 
@@ -72,25 +73,26 @@ account owner can accept it.
 **A refund revokes the product that was refunded. Not the buyer.** This matters the moment you sell more
 than one thing:
 
-1. **Only the teams on that grant.** Teams that came from a _different_ purchase are not touched.
+1. **Only the teams on that grant.** Teams that came from a _different_ purchase, or from another product of
+   the same order, are not touched.
 2. **Any pending invitation** for that buyer is cancelled - an unaccepted invite is still a grant in flight -
    and issued again for any team another purchase still entitles them to.
-3. **Then org membership is reconciled against live GitHub state.** The worker asks GitHub which of your
-   configured teams the buyer is still in. If they are in **any** of them they **keep their org membership**,
-   and everything their other purchases entitle them to. Only when they are in **no** product team at all is
-   the buyer removed from the organization - an org member with no team gets nothing anyway (your base
-   permissions are `No permission`), so leaving them there would be untidy, not generous.
+3. **Org membership goes last, and only when nothing says to keep it.** A buyer with another live purchase
+   **keeps their org membership**, and everything that purchase entitles them to. Otherwise the worker asks
+   GitHub whether they are still in any team of the organization, one you put them in by hand included. Only
+   a buyer in **no** team at all is removed from the organization - an org member with no team gets nothing
+   anyway (your base permissions are `No permission`), so leaving them there would be untidy, not generous.
 
 So the case sellers worry about is already handled: **a buyer who owns product A, buys product B, then
-refunds B, loses B and keeps A.** The check is made against GitHub itself, never against the worker's own
-records, so it stays correct even after a grant record has aged out.
+refunds B, loses B and keeps A.** The last check is made against GitHub itself, never against the worker's
+own records, so it stays correct even after a grant record has aged out.
 
 **The support ticket this saves you.** GitHub's own emails are what cause the panic, not the software. Every
 revoke sends a **team**-removal notice, which is accurate and reads like what it is. The alarming one is the
 SECOND email: a buyer left in no team at all is also told they were removed from the **organization**, which
 reads like a ban. It is not, and nothing else was touched. A buyer who still holds another purchase stays in
-that purchase's team, so they get the team notice and never the organization one. Full rules, including the
-one caveat about teams you add by hand, are in the [setup guide](./docs/setup-guide.md).
+that purchase's team, so they get the team notice and never the organization one. Full rules are in the
+[setup guide](./docs/setup-guide.md).
 
 ## Guided setup (recommended)
 
@@ -213,7 +215,9 @@ Add the Cloudflare bindings (Workflow, KV, Durable Object), put your secrets (`G
 
 - **Stripe** adapter: HMAC-verified `checkout.session.completed`,
   `checkout.session.async_payment_succeeded`, `payment_intent.succeeded`, `charge.refunded`,
-  `charge.dispute.created`.
+  `refund.created`, `refund.updated`, `charge.dispute.created`.
+- **Orders of several products**: one payment, one claim, and a refund that names a product takes back that
+  product alone.
 - **Grant and revoke** engine: a durable Cloudflare Workflow, idempotent on retried webhooks, GitHub
   rate-limit backoff, and reconciliation around manual changes.
 - **Claim flow**: a one-time claim link plus a single-flight Durable Object so two submissions can't

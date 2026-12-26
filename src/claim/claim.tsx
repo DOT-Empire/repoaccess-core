@@ -4,6 +4,7 @@
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-06: the claim link names the claimed handle on `granted`, and a
 // revoked transaction resolves to `ended`.
+// Modified by DOT-Empire on 2026-12-26: a claim carries the lines of an order of several products.
 
 import type { Context } from 'hono'
 import type {
@@ -25,6 +26,7 @@ import {
   CLAIM_SUBMITTED_TTL_SEC,
 } from '../kv-keys'
 import { claimGuard } from './claim-guard'
+import type { OrderLine } from '../lines'
 import { safeUrl } from '../security/safe-url'
 import type { ClaimTemplate } from './claim-template'
 
@@ -65,7 +67,10 @@ type ByTxnCtx = Context<
 interface PendingClaim {
   adapter: string
   product_id: string
+  /** The teams this claim gives now. On an order with lines, those of the lines that still stand. */
   teams: string[]
+  /** Every line of an order of several products, ended ones included. */
+  lines?: OrderLine[]
   buyer_email: string | null
   transaction_id: string
   /** Absolute expiry (epoch seconds) anchored at claim creation - preserved across re-puts. */
@@ -318,6 +323,7 @@ export async function completeClaim(
     buyer_email: claim.buyer_email,
     github_username: username,
     is_full_refund: null,
+    ...(claim.lines ? { lines: claim.lines.map((line) => line.id) } : {}),
   }
   // Fold the submitted handle into the id: a corrected handle → new id → re-runs the grant
   // even while a failed attempt is still in its retention window; the SAME handle → same id → dedups.

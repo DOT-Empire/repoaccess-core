@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: GitHub answers which teams a login is in.
 
 import {
   env as testEnv,
@@ -9,6 +10,7 @@ import {
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { WorkflowStep } from 'cloudflare:workers'
 import { makeMemoStep, makeStep } from './helpers'
+import { answerRead } from './fixtures/github'
 import { executeAccessWorkflow } from '../src/workflow/workflow'
 import { claimGuard } from '../src/claim/claim-guard'
 import { completeClaim } from '../src/claim/claim'
@@ -141,6 +143,8 @@ function fakeGithub(
         status,
         headers: { 'content-type': 'application/json' },
       })
+    const read = answerRead(path, init, members)
+    if (read) return json(read.status, read.body)
     if (team) {
       const key = `${team[1]}:${team[2]}`
       if (method === 'GET')

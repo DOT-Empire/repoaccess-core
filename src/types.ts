@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: `lineTeams`, and the lines and named refund of an order of
+// several products.
 
 /**
  * Pinned core contract.
@@ -154,6 +156,12 @@ export interface RepoAccessConfig {
   githubOrg: string
   /** Product→team map as a typed object. (was the `PRODUCT_TEAM_MAP` JSON-string var) */
   productTeamMap: ProductTeamMap
+  /**
+   * The teams each line of an order of several products gives, by line id. Optional: a line that is not
+   * listed gives the team `addon-<id>`, so a new add-on needs no config change and no deploy. An order
+   * with lines is granted by claim and revoked automatically with no entry in `productTeamMap`.
+   */
+  lineTeams?: Record<string, string[]>
   /** Claim-page branding; optional - the controller fills neutral defaults. (was `CLAIM_BRAND_*`) */
   branding?: Partial<Branding>
   /** Outbound event delivery; optional/opt-in. (was `EVENT_WEBHOOK_URL` / `EVENT_WEBHOOK_ALLOWLIST`) */
@@ -195,6 +203,14 @@ export interface NormalizedEvent {
    * Used to alias-resolve /claim/by-txn. Unset when the redirect id IS the transaction_id.
    */
   redirect_alias_id?: string
+  /**
+   * Sales only: the ids of the products in an order of several, whose `product_id` is then empty. `null`
+   * when the order lists products that cannot be read, which grants nothing and is reported as failed.
+   * Unset for an order sold by `product_id`.
+   */
+  lines?: string[] | null
+  /** Refund events only: the one line this refund ends, when the refund names it. */
+  refunded_line?: string
 }
 
 export interface RawRequest {
@@ -295,9 +311,9 @@ export interface PaymentAdapter {
    * `parse → enqueue` path. It exists for providers whose webhook carries handshake steps as well as
    * terminal events - e.g. an interactive pre-charge query the adapter must answer (its own bounded
    * outbound call) before the terminal payment event arrives and flows through `parse`, or a verified
-   * event the adapter recognises whose correct outcome is "nothing to grant" and must be acknowledged
+   * event the adapter recognises whose correct outcome is "nothing to do" and must be acknowledged
    * 200 rather than 400 (the Stripe adapter does this for a Checkout Session whose payment has not
-   * settled). An adapter that omits it is unaffected.
+   * settled, and for a refund that names no product). An adapter that omits it is unaffected.
    */
   handle?(raw: RawRequest, env: CloudflareBindings): Promise<Response | null>
 }

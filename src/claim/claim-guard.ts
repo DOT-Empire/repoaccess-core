@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
+// Modified by DOT-Empire on 2026-12-26: an order of several products is kept, and ends, line by line.
 
 import { DurableObject } from 'cloudflare:workers'
 import { revokeGate } from '../config/config'
 import { GRANT_TTL_SEC } from '../kv-keys'
+import { standingLines, teamsOf, type OrderLine } from '../lines'
 import type { GrantOrigin, RevokePolicy } from '../types'
 
 /**
@@ -86,6 +88,15 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * for it, so a refund of it removes its teams exactly as before unless a registered purchase still
  * entitles them. Each entry expires `GRANT_TTL_SEC` after registration, with the grant record it stands
  * beside.
+ *
+ * AN ORDER OF SEVERAL PRODUCTS ENDS LINE BY LINE. Its grant carries `lines`, every line of the order,
+ * and a refund that names one of them ends that line alone. The transaction moves to `revoked` only when
+ * no line is left standing, so `revoked` still means the whole purchase is dead. Which lines have ended
+ * is worked out from the recorded refunds each time it is asked (`standingLines`), never stored as a
+ * second answer that could disagree with them. A grant's `teams` are the teams still in place, narrowed
+ * once a line's team has been withdrawn (`dropTeams`), so a withdrawal that failed is found again by the
+ * next refund event. In the buyer's ledger the entry holds only the lines that stand, and never expires:
+ * it is what says who still owns an add-on after the grant record has gone.
  */
 
 export type AcquireResult =
@@ -103,13 +114,18 @@ export type GuardStatus =
 export interface RefundFacts {
   event_type: 'refund' | 'chargeback' | 'access_ended'
   is_full_refund: boolean | null
+  /** The one line the refund named, on a refund that named one. */
+  line?: string
 }
 
 /** The guard's copy of a committed grant: the same facts the KV grant record carries. */
 export interface GrantCopy {
   github_username: string
   org: string
+  /** The teams in place. On an order with lines, those a refunded line gave are gone from it. */
   teams: string[]
+  /** Every line of an order of several products, ended ones included. */
+  lines?: OrderLine[]
   product_id: string
   granted_at: string
   origin?: GrantOrigin
@@ -128,29 +144,30 @@ export interface GuardSnapshot {
 }
 
 export type CommitResult =
-  | { committed: true; sequence: number }
+  // `refunds` comes with an order of several products, whose grant goes on to end the lines they name.
+  | { committed: true; sequence: number; refunds?: RefundFacts[] }
   | { committed: false; snapshot: GuardSnapshot }
 
 /**
  * One transaction in a buyer's ledger: the teams it entitles and when the entry lapses; which of them
  * its grant wrote (absent until the grant has written them); and the teams a revoke kept on its account
- * and that its end must withdraw if it never commits.
+ * and that its end must withdraw if it never commits. `lines` are the lines of an order of several
+ * products that still stand, and `teams` is then every team those lines give.
  */
 export interface LedgerEntry {
   teams: string[]
+  lines?: OrderLine[]
   expires_at: number
   written?: string[]
   owed?: string[]
 }
 
-function unionOfTeams(entries: Iterable<LedgerEntry>): string[] {
-  const teams = new Set<string>()
-  for (const entry of entries) for (const slug of entry.teams) teams.add(slug)
-  return [...teams]
-}
-
 const LEDGER_ROLE = 'buyer_ledger'
 const LEDGER_PREFIX = 'ledger:'
+// When an entry with lines lapses, which is never. A date rather than no date at all, because the last
+// version of this worker reads a missing one as already lapsed, and it must still count the entry if the
+// worker is rolled back to it.
+const NEVER_LAPSES_AT = Date.UTC(2200, 0, 1)
 // Every key a transaction object can hold. A ledger method finding any of them refuses to run.
 const TRANSACTION_KEYS = [
   'status',
@@ -203,6 +220,9 @@ export class ClaimGuard extends DurableObject {
    * `revoked` and the snapshot is returned so the grant can withdraw itself. Otherwise the status
    * becomes `granted`, the copy is stored, and the sequence minted for that transition is returned. A
    * repeat commit of an already `granted` transaction refreshes the copy and mints nothing.
+   *
+   * An order with lines is refused only when no line is left standing. The recorded refunds come back
+   * with the commit, so the grant can withdraw a line that ended while it was in flight.
    */
   async commitGrant(
     grant: GrantCopy,
@@ -211,21 +231,45 @@ export class ClaimGuard extends DurableObject {
     await this.asTransaction()
     const status = await this.currentStatus()
     const refunds = await this.recordedRefunds()
-    if (
-      status === 'revoked' ||
-      refunds.some((facts) => revokeGate(policy, facts) === 'revoke')
-    ) {
+    const ended = grant.lines
+      ? standingLines(grant.lines, refunds).length === 0
+      : refunds.some((facts) => revokeGate(policy, facts) === 'revoke')
+    if (status === 'revoked' || ended) {
       if (status !== 'revoked') await this.transition('revoked')
       return { committed: false, snapshot: await this.snapshot() }
     }
     if (status === 'granted') {
       await this.ctx.storage.put('grant', grant)
       await this.scheduleCopyExpiry(grant)
-      return { committed: true, sequence: await this.currentSequence() }
+      return {
+        committed: true,
+        sequence: await this.currentSequence(),
+        ...(grant.lines ? { refunds } : {}),
+      }
     }
     const sequence = await this.transition('granted', { grant })
     await this.scheduleCopyExpiry(grant)
-    return { committed: true, sequence }
+    return {
+      committed: true,
+      sequence,
+      ...(grant.lines ? { refunds } : {}),
+    }
+  }
+
+  /**
+   * Take teams a refund has withdrawn off the committed copy, and return what the copy is now. Null when
+   * there is no copy: the whole purchase was revoked meanwhile, or its copy expired.
+   */
+  async dropTeams(teams: string[]): Promise<GrantCopy | null> {
+    await this.asTransaction()
+    const grant = await this.ctx.storage.get<GrantCopy>('grant')
+    if (!grant) return null
+    const left = {
+      ...grant,
+      teams: grant.teams.filter((slug) => !teams.includes(slug)),
+    }
+    await this.ctx.storage.put('grant', left)
+    return left
   }
 
   /**
@@ -321,18 +365,25 @@ export class ClaimGuard extends DurableObject {
   /**
    * Record that transaction `key` (`{adapter}:{transaction_id}`) entitles `teams`. Called by a grant
    * after its entry check and before its first GitHub write. Registering a key that is already present
-   * changes nothing, so a replayed step cannot move an entry's expiry.
+   * changes nothing, so a replayed step cannot move an entry's expiry. An entry with `lines` never
+   * expires, so no alarm is set for it.
    */
-  async registerGrant(key: string, teams: string[]): Promise<void> {
+  async registerGrant(
+    key: string,
+    teams: string[],
+    lines?: OrderLine[],
+  ): Promise<void> {
     await this.asLedger()
     const entryKey = LEDGER_PREFIX + key
     if ((await this.ctx.storage.get<LedgerEntry>(entryKey)) !== undefined)
       return
     const entry: LedgerEntry = {
       teams: [...teams],
-      expires_at: Date.now() + GRANT_TTL_SEC * 1000,
+      ...(lines ? { lines } : {}),
+      expires_at: lines ? NEVER_LAPSES_AT : Date.now() + GRANT_TTL_SEC * 1000,
     }
     await this.ctx.storage.put({ role: LEDGER_ROLE, [entryKey]: entry })
+    if (lines) return
     const alarm = await this.ctx.storage.getAlarm()
     if (alarm === null || alarm > entry.expires_at)
       await this.ctx.storage.setAlarm(entry.expires_at)
@@ -380,16 +431,55 @@ export class ClaimGuard extends DurableObject {
       }
       return { entitled: [], kept: [] }
     }
-    const entitled = unionOfTeams(remaining.values())
+    const entitled = teamsOf(remaining.values())
     const kept = teams.filter((slug) => entitled.includes(slug))
-    const debts = kept.filter((slug) => removed?.written?.includes(slug))
-    for (const [otherKey, entry] of remaining) {
-      const owed = debts.filter((slug) => entry.teams.includes(slug))
-      if (owed.length === 0) continue
-      const merged = [...new Set([...(entry.owed ?? []), ...owed])]
-      await this.ctx.storage.put(otherKey, { ...entry, owed: merged })
-    }
+    await this.recordDebts(
+      kept.filter((slug) => removed?.written?.includes(slug)),
+    )
     return { entitled, kept }
+  }
+
+  /**
+   * `withdrawGrant` for an order that keeps some of its lines. Narrow transaction `key`'s entry to the
+   * lines in `standing`, and return, atomically:
+   *   - `entitled`: every team the buyer's entries entitle now, this order's standing lines among them;
+   *   - `kept`: those of `teams` (what the ended lines gave) among them;
+   *   - `owed`: debts recorded on this entry for a team none of them entitles, which must go too.
+   * Narrowing an entry already narrowed changes nothing.
+   */
+  async endLines(
+    key: string,
+    standing: string[],
+    teams: string[],
+  ): Promise<{ entitled: string[]; kept: string[]; owed: string[] }> {
+    await this.asLedger()
+    const entryKey = LEDGER_PREFIX + key
+    const entry = await this.ctx.storage.get<LedgerEntry>(entryKey)
+    if (entry?.lines) {
+      const lines = entry.lines.filter(({ id }) => standing.includes(id))
+      const left = teamsOf(lines)
+      const stillGiven = (slug: string) => left.includes(slug)
+      await this.ctx.storage.put(entryKey, {
+        ...entry,
+        lines,
+        teams: left,
+        ...(entry.written ? { written: entry.written.filter(stillGiven) } : {}),
+        ...(entry.owed ? { owed: entry.owed.filter(stillGiven) } : {}),
+      })
+    }
+    const entitled = await this.entitledTeams()
+    const kept = teams.filter((slug) => entitled.includes(slug))
+    await this.recordDebts(
+      kept.filter((slug) => entry?.written?.includes(slug)),
+    )
+    const owed = (entry?.owed ?? []).filter((slug) => !entitled.includes(slug))
+    return { entitled, kept, owed }
+  }
+
+  /** Every team the buyer's live entries entitle. Empty means the ledger holds nothing for them. */
+  async entitledTeams(): Promise<string[]> {
+    await this.asLedger()
+    return teamsOf((await this.liveEntries()).values())
   }
 
   /**
@@ -425,14 +515,17 @@ export class ClaimGuard extends DurableObject {
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
     }
-    const entitled = unionOfTeams(remaining.values())
+    const entitled = teamsOf(remaining.values())
     const owed = (released?.owed ?? []).filter(
       (slug) => !entitled.includes(slug),
     )
     return { owed, entitled }
   }
 
-  /** Drop every lapsed entry; an object left with none no longer exists. Reschedules for the next. */
+  /**
+   * Drop every lapsed entry; an object left with none no longer exists. Reschedules for the next, when
+   * an entry that can lapse is left.
+   */
   private async expireLedger(): Promise<void> {
     const now = Date.now()
     const entries = await this.ctx.storage.list<LedgerEntry>({
@@ -447,12 +540,11 @@ export class ClaimGuard extends DurableObject {
       return
     }
     if (lapsed.length > 0) await this.ctx.storage.delete(lapsed)
-    const next = Math.min(
-      ...[...entries]
-        .filter(([entryKey]) => !lapsed.includes(entryKey))
-        .map(([, entry]) => entry.expires_at),
-    )
-    await this.ctx.storage.setAlarm(next)
+    const lapsing = [...entries]
+      .filter(([entryKey, entry]) => !lapsed.includes(entryKey) && !entry.lines)
+      .map(([, entry]) => entry.expires_at)
+    if (lapsing.length > 0)
+      await this.ctx.storage.setAlarm(Math.min(...lapsing))
   }
 
   /** The entries that have not lapsed. A lapsed entry awaiting its alarm entitles nothing. */
@@ -546,12 +638,14 @@ export class ClaimGuard extends DurableObject {
     const known = refunds.some(
       (r) =>
         r.event_type === facts.event_type &&
-        r.is_full_refund === facts.is_full_refund,
+        r.is_full_refund === facts.is_full_refund &&
+        r.line === facts.line,
     )
     if (known) return
     refunds.push({
       event_type: facts.event_type,
       is_full_refund: facts.is_full_refund,
+      ...(facts.line === undefined ? {} : { line: facts.line }),
     })
     await this.ctx.storage.put('refunds', refunds)
   }
