@@ -41,7 +41,7 @@ Two of Cloudflare's free-plan limits are the ones that bind here: **1,000 KV wri
 | Sale in `username` mode (the handle arrived with the payment) | 8              | 2         | 0          |
 | Sale in `claim` mode (the buyer enters their handle)          | 15             | 7         | 2          |
 | Later sale to a buyer who claimed before                      | 9              | 2         | 0          |
-| Refund, chargeback or ended access, access revoked            | 12 to 13       | 0         | 1          |
+| Refund, chargeback or ended access, access revoked            | 12 to 13       | 1         | 1          |
 | Refund that names one product in an order of several          | 12 to 15       | 1         | 0          |
 
 Those figures are for the Stripe adapter, one team per product, and a buyer who is not already a
@@ -55,8 +55,10 @@ A revoke costs 13 steps while the buyer's invitation is still pending and 12 onc
 more step plus one call per team when it re-issues an invitation for teams another purchase entitles. The
 last thing it does before removing anyone from the organization is ask GitHub, in one step, whether they are
 still in any team. If GitHub refuses your token that read, the worker lists your teams and checks each one
-instead, which costs one step for every 100 teams you have and one for every team it checks. A buyer who
-leaves the organization is then forgotten, which adds two KV deletes for each email they claimed with.
+instead, which costs one step for every 100 teams you have and one for every team it checks. When a buyer
+leaves the organization, the worker records the departure with the one KV write shown in the table.
+For each saved claim it clears, add one KV write and one KV delete. Clearing a login from a historical
+import can add two more deletes per email.
 
 The last row counts both events Stripe sends for such a refund: the refund itself, which names the product,
 and a `charge.refunded` beside it, which names nothing and changes nothing. It is the lower figure once the
@@ -69,8 +71,10 @@ Divide the limits by the table and the free plan carries roughly:
 - **about 140 a day** in `claim` mode, and about 330 to buyers who claimed before,
 - **about 140 a day** in `username` mode and **105** in `claim` mode even if every single sale is refunded.
 
-Which limit binds first changes with the mode: `username` runs out of steps first, `claim` runs out of
-writes first.
+For sales alone, `username` mode runs out of steps first and `claim` mode runs out of writes first.
+With a pending-invitation refund on every sale, a sale and refund together use 21 steps and 3 writes
+in `username` mode, or 28 steps and 9 writes in `claim` mode with one saved email cleared. In both
+cases, the 3,000-step limit comes first.
 
 If you outgrow that, the Workers Paid plan is **$5 a month** and lifts the same two limits to 1
 million KV writes and 500,000 Workflow steps per month, with anything past that costing under a cent

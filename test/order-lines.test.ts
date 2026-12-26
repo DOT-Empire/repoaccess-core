@@ -9,6 +9,7 @@ import {
   runInDurableObject,
 } from 'cloudflare:test'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import type { LedgerEntry } from '../src/claim/claim-guard'
 import type { EventEnvelope } from '../src/events'
 import { fakeGithub } from './fixtures/github'
 import {
@@ -404,6 +405,41 @@ describe('a team another product still gives', () => {
       'addon-quote-page',
     ])
   })
+
+  it.each([
+    ['a standalone purchase', false],
+    ['a standalone purchase recorded before the ledger change', true],
+  ] as const)(
+    'is kept for %s past the refund lookup window',
+    async (_name, legacy) => {
+      const gh = fakeGithub({ teams: TEAMS })
+      const worker = orderWorker()
+      const boughtAt = Date.now()
+      await worker.buys({ product_id: 'prod_plugin' }, 'pi_plugin')
+
+      if (legacy) {
+        await runInDurableObject(ledger(), async (_i, s) => {
+          const key = 'ledger:stripe:pi_plugin'
+          const entry = await s.storage.get<LedgerEntry>(key)
+          expect(entry?.teams).toEqual(['iagreed'])
+          const expiresAt = boughtAt + 180 * DAY_MS
+          await s.storage.put(key, { ...entry, expires_at: expiresAt })
+          await s.storage.setAlarm(expiresAt)
+        })
+      }
+
+      vi.spyOn(Date, 'now').mockReturnValue(boughtAt + 181 * DAY_MS)
+      if (legacy) await runDurableObjectAlarm(ledger())
+      await worker.buys({ lines: `iagreed-plugin:9700,${ONE}` })
+      await worker.stripeSends(refund('iagreed-plugin'))
+
+      const recentOrder = await runInDurableObject(ledger(), (_i, s) =>
+        s.storage.get<LedgerEntry>(`ledger:stripe:${TXN}`),
+      )
+      expect(recentOrder?.lines?.map(({ id }) => id)).toEqual(['invoice-page'])
+      expect(gh.teamsOf('octocat')).toEqual(['addon-invoice-page', 'iagreed'])
+    },
+  )
 })
 
 describe('who leaves the organization', () => {
@@ -521,21 +557,13 @@ describe("the buyer's ledger of an order with lines", () => {
       alarm: await s.storage.getAlarm(),
     }))
 
-  it('outlasts 180 days, while an order with none lapses as it does today', async () => {
+  it('outlasts 180 days', async () => {
     const gh = fakeGithub({ teams: TEAMS })
     const worker = orderWorker()
-    await worker.buys({ product_id: 'prod_plugin' }, 'pi_plugin')
     await worker.buys({ lines: `iagreed-plugin:9700,${ONE}` })
-    const plain = (await stored()).entries['ledger:stripe:pi_plugin']
-    expect(Object.keys(plain as object).sort()).toEqual([
-      'expires_at',
-      'teams',
-      'written',
-    ])
 
     const realNow = Date.now()
     vi.spyOn(Date, 'now').mockReturnValue(realNow + 181 * DAY_MS)
-    expect(await runDurableObjectAlarm(ledger())).toBe(true)
     const { entries, alarm } = await stored()
     expect(entries).toEqual({
       [`ledger:stripe:${TXN}`]: expect.objectContaining({
