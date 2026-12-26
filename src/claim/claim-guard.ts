@@ -75,8 +75,9 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * written before the ledger existed is a transaction object) and never has a `ledger:` key. Every method
  * checks the role it is called under and throws on the wrong one, `alarm()` dispatches on it, and the
  * ledger's methods refuse an object that already holds transaction state.
- * A historical-login guard carries only `role: 'buyer_login_history_blocked'`. Its name is under
- * `buyer:history:`, where a valid GitHub login cannot collide with it. It has no alarm.
+ * A history guard carries `role: 'buyer_login_history_blocked'` once a login has claimed or left.
+ * The departure guard also tracks which generation of claims can be reused. These guards have no alarm
+ * and live under `buyer:history:`, where a valid GitHub login cannot collide with them.
  *
  * An entry is REGISTERED by the grant after its entry check and before its first GitHub write, and it
  * counts from that moment, committed or not: a grant still in flight will write the team, so a refund
@@ -88,8 +89,8 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * A transaction the ledger has never heard of (a grant made before the ledger existed) is UNKNOWN to it,
  * never "not entitled": removing it changes nothing and records no debt, and nothing in the ledger speaks
  * for it, so a refund of it removes its teams exactly as before unless a registered purchase still
- * entitles them. Each entry expires `GRANT_TTL_SEC` after registration, with the grant record it stands
- * beside.
+ * entitles them. Standalone entries registered but never written lapse after `GRANT_TTL_SEC`.
+ * Written entries keep their teams independently of the grant lookup window.
  *
  * AN ORDER OF SEVERAL PRODUCTS ENDS LINE BY LINE. Its grant carries `lines`, every line of the order,
  * and a refund that names one of them ends that line alone. The transaction moves to `revoked` only when
@@ -167,10 +168,19 @@ export interface LedgerEntry {
 const LEDGER_ROLE = 'buyer_ledger'
 const LEDGER_PREFIX = 'ledger:'
 const HISTORY_BLOCKED_ROLE = 'buyer_login_history_blocked'
-// When an entry with lines lapses, which is never. A date rather than no date at all, because the last
-// version of this worker reads a missing one as already lapsed, and it must still count the entry if the
-// worker is rolled back to it.
+// A date rather than no date at all, so an older worker still counts the entry after a rollback.
 const NEVER_LAPSES_AT = Date.UTC(2200, 0, 1)
+
+function ledgerExpiry(entry: LedgerEntry): number {
+  // Surviving standalone rows from earlier workers still carry a finite expiry after the grant wrote.
+  return entry.written === undefined ? entry.expires_at : NEVER_LAPSES_AT
+}
+
+interface BuyerDeparture {
+  generation: number
+  pending: boolean
+}
+
 // Every key a transaction object can hold. A ledger method finding any of them refuses to run.
 const TRANSACTION_KEYS = [
   'status',
@@ -192,6 +202,28 @@ export class ClaimGuard extends DurableObject {
   async blockBuyerHistory(): Promise<void> {
     if (await this.hasBlockedBuyerHistory()) return
     await this.ctx.storage.put('role', HISTORY_BLOCKED_ROLE)
+  }
+
+  async buyerDeparture(): Promise<BuyerDeparture> {
+    if (!(await this.hasBlockedBuyerHistory())) return { generation: 0, pending: false }
+    return (await this.ctx.storage.get<BuyerDeparture>('departure')) ?? {
+      generation: 1,
+      pending: false,
+    }
+  }
+
+  /** Invalidate the generation of every existing claim before attempting organization removal. */
+  async beginBuyerDeparture(): Promise<number> {
+    const generation = (await this.buyerDeparture()).generation + 1
+    const departure: BuyerDeparture = { generation, pending: true }
+    await this.ctx.storage.put({ role: HISTORY_BLOCKED_ROLE, departure })
+    return generation
+  }
+
+  async finishBuyerDeparture(generation: number): Promise<void> {
+    const departure = await this.buyerDeparture()
+    if (departure.generation === generation && departure.pending)
+      await this.ctx.storage.put('departure', { generation, pending: false })
   }
 
   async acquire(): Promise<AcquireResult> {
@@ -411,14 +443,19 @@ export class ClaimGuard extends DurableObject {
    * Record which of its teams transaction `key`'s grant WROTE - found absent and added - as opposed to
    * found already present. Called with the grant record, after the last GitHub write. Only a team a
    * grant wrote can become a debt when that grant is revoked (see `withdrawGrant`). An absent entry is
-   * left alone, and a repeat call writes the same value.
+   * left alone, and a repeat call writes the same value. Once the grant record exists the ledger
+   * keeps ownership until the grant is withdrawn or an unsuccessful grant releases the entry.
    */
   async recordWritten(key: string, written: string[]): Promise<void> {
     await this.asLedger()
     const entryKey = LEDGER_PREFIX + key
     const entry = await this.ctx.storage.get<LedgerEntry>(entryKey)
     if (entry === undefined) return
-    await this.ctx.storage.put(entryKey, { ...entry, written: [...written] })
+    await this.ctx.storage.put(entryKey, {
+      ...entry,
+      expires_at: NEVER_LAPSES_AT,
+      written: [...written],
+    })
   }
 
   /**
@@ -551,20 +588,20 @@ export class ClaimGuard extends DurableObject {
     const entries = await this.ctx.storage.list<LedgerEntry>({
       prefix: LEDGER_PREFIX,
     })
-    const lapsed = [...entries]
-      .filter(([, entry]) => entry.expires_at <= now)
-      .map(([entryKey]) => entryKey)
+    const lapsed: string[] = []
+    let nextExpiry = NEVER_LAPSES_AT
+    for (const [entryKey, entry] of entries) {
+      const expiry = ledgerExpiry(entry)
+      if (expiry <= now) lapsed.push(entryKey)
+      else nextExpiry = Math.min(nextExpiry, expiry)
+    }
     if (lapsed.length === entries.size) {
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
       return
     }
     if (lapsed.length > 0) await this.ctx.storage.delete(lapsed)
-    const lapsing = [...entries]
-      .filter(([entryKey, entry]) => !lapsed.includes(entryKey) && !entry.lines)
-      .map(([, entry]) => entry.expires_at)
-    if (lapsing.length > 0)
-      await this.ctx.storage.setAlarm(Math.min(...lapsing))
+    if (nextExpiry < NEVER_LAPSES_AT) await this.ctx.storage.setAlarm(nextExpiry)
   }
 
   /** The entries that have not lapsed. A lapsed entry awaiting its alarm entitles nothing. */
@@ -573,7 +610,7 @@ export class ClaimGuard extends DurableObject {
     const entries = await this.ctx.storage.list<LedgerEntry>({
       prefix: LEDGER_PREFIX,
     })
-    return new Map([...entries].filter(([, entry]) => entry.expires_at > now))
+    return new Map([...entries].filter(([, entry]) => ledgerExpiry(entry) > now))
   }
 
   private async isLedger(): Promise<boolean> {

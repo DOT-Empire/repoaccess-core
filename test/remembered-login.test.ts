@@ -8,6 +8,8 @@ import {
   runInDurableObject,
 } from 'cloudflare:test'
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { buyerHistoryGuard } from '../src/claim/claim-guard'
+import { recallLogin, rememberLogin } from '../src/claim/remembered-login'
 import { makeMemoStep } from './helpers'
 import { fakeGithub } from './fixtures/github'
 import {
@@ -192,6 +194,28 @@ describe('a historical fill', () => {
 })
 
 describe('what the worker remembers', () => {
+  it('refuses to recall a saved login after its departure is recorded', async () => {
+    await rememberLogin(testEnv, EMAIL, 'octocat')
+    expect(await recallLogin(testEnv, EMAIL)).toBe('octocat')
+
+    await buyerHistoryGuard(testEnv, 'left', 'octocat').blockBuyerHistory()
+
+    expect(await recallLogin(testEnv, EMAIL)).toBeNull()
+  })
+
+  it('refuses to recall a saved login when ownership cannot be checked', async () => {
+    await rememberLogin(testEnv, EMAIL, 'octocat')
+    const unavailable = {
+      ...testEnv,
+      get CLAIM_GUARD(): CloudflareBindings['CLAIM_GUARD'] {
+        throw new Error('Ownership store unavailable')
+      },
+    }
+
+    const login = await recallLogin(unavailable, EMAIL).catch(() => null)
+    expect(login).toBeNull()
+  })
+
   it('is the login under a hash of the email, found from either side, for good', async () => {
     fakeGithub({ teams: TEAMS })
     await orderWorker().buys(from(EMAIL, PLUGIN))

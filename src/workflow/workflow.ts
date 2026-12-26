@@ -67,6 +67,7 @@ import {
   claimSubmittedKey,
 } from '../kv-keys'
 import {
+  buyerHistoryGuard,
   buyerLedger,
   claimGuard,
   copyExpiresAt,
@@ -376,8 +377,23 @@ async function rememberedLogin(
 ): Promise<string | null> {
   if (event.github_username || !event.buyer_email) return null
   return step.do(`buyer-login-read:${adapter}:${event.transaction_id}`, () =>
-    recallLogin(env, event.buyer_email),
+    readRememberedLogin(env, event),
   )
+}
+
+async function readRememberedLogin(
+  env: CloudflareBindings,
+  event: NormalizedEvent,
+): Promise<string | null> {
+  try {
+    return await recallLogin(env, event.buyer_email)
+  } catch (err) {
+    log('warn', 'claimed login could not be checked, asking the buyer to claim', {
+      transaction_id: event.transaction_id,
+      error: String(err),
+    })
+    return null
+  }
 }
 
 /**
@@ -397,12 +413,9 @@ async function rememberClaimedLogin(
   try {
     await step.do(
       `buyer-login-write:${adapter}:${event.transaction_id}`,
-      async () => {
-        const entitled = await buyerLedger(env, username).entitledTeams()
-        if (entitled.length === 0) return false
-        await rememberLogin(env, event.buyer_email, username)
-        return true
-      },
+      () => rememberLogin(env, event.buyer_email, username, async () =>
+        (await buyerLedger(env, username).entitledTeams()).length > 0,
+      ),
     )
   } catch (err) {
     log('warn', 'claimed login not remembered, the next purchase will ask', {
@@ -412,25 +425,17 @@ async function rememberClaimedLogin(
   }
 }
 
-/** Forget a login that is out of the organization or gone from GitHub. Never fails its caller. */
+/** Retry cleanup independently of the GitHub removal that made the mapping invalid. */
 async function forgetClaimedLogin(
   step: WorkflowStep,
   env: CloudflareBindings,
-  event: NormalizedEvent,
   username: string,
   labelPrefix: string,
 ): Promise<void> {
-  try {
-    await step.do(`${labelPrefix}buyer-login-forget:${username}`, async () => {
-      await forgetLogin(env, username)
-      return true
-    })
-  } catch (err) {
-    log('warn', 'claimed login not forgotten, a later purchase may use it', {
-      transaction_id: event.transaction_id,
-      error: String(err),
-    })
-  }
+  await step.do(`${labelPrefix}buyer-login-forget:${username}`, async () => {
+    await forgetLogin(env, username)
+    return true
+  })
 }
 
 async function runGrant(
@@ -572,6 +577,28 @@ async function runGrant(
       return true
     },
   )
+  // The first lookup is a replayable step. Check again once the ledger protects this grant
+  // from a new withdrawal, so a departure between lookup and registration requires a claim.
+  const loginConfirmed = !fromMemory || await step.do(
+    `buyer-login-revalidate:${adapter}:${event.transaction_id}`,
+    async () => (await readRememberedLogin(env, event)) === username,
+  )
+  if (!loginConfirmed) {
+    await settleUncommittedGrant(step, env, org, origin, adapter, event, sink)
+    await runClaimFallback(
+      step,
+      env,
+      org,
+      origin,
+      adapter,
+      event,
+      teams,
+      lines,
+      sink,
+      'remembered username could not be confirmed, falling back to claim',
+    )
+    return
+  }
 
   const grantedTeams: string[] = []
   // What a failure for good gives back. An order of several products can fail on one team after writing
@@ -669,7 +696,21 @@ async function runGrant(
         // 302s to this claim, so the buyer lands on the form with the reason shown.
         // A remembered login is forgotten instead, before anyone else can register the name, and the
         // form explains nothing: there is no typing of theirs to correct.
-        if (fromMemory) await forgetClaimedLogin(step, env, event, username, '')
+        if (fromMemory) {
+          await step.do(`buyer-login-invalidate:${username}`, async () => {
+            const guard = buyerHistoryGuard(env, 'left', username)
+            await guard.finishBuyerDeparture(await guard.beginBuyerDeparture())
+            return true
+          })
+          try {
+            await forgetClaimedLogin(step, env, username, '')
+          } catch (err) {
+            log('warn', 'invalidated login index cleanup did not finish', {
+              transaction_id: event.transaction_id,
+              error: String(err),
+            })
+          }
+        }
         await runClaimFallback(
           step,
           env,
@@ -2206,7 +2247,16 @@ async function removeMemberships(
     step,
     env,
     `${p}org-del:${username}`,
-    (e) => github.removeOrgMembership(e, org, username),
+    async (e) => {
+      // Persist the reuse barrier before GitHub can remove the login. A failed or uncertain
+      // removal leaves the old mappings invalid, even if the index cleanup never runs.
+      const guard = buyerHistoryGuard(e, 'left', username)
+      const generation = await guard.beginBuyerDeparture()
+      const result = await github.removeOrgMembership(e, org, username)
+      if (result.status === 204 || result.status === 404)
+        await guard.finishBuyerDeparture(generation)
+      return result
+    },
     async (e) =>
       (await buyerLedger(e, username).entitledTeams()).length > 0 ? true : null,
   )
@@ -2214,7 +2264,7 @@ async function removeMemberships(
   if (isDegradedToken(orgDel)) await abort(`org-del`, orgDel.status)
   // 204: taken out. 404: was not in, as when an invitation never accepted was cancelled above.
   if (orgDel.status === 204 || orgDel.status === 404)
-    await forgetClaimedLogin(step, env, event, username, p)
+    await forgetClaimedLogin(step, env, username, p)
 }
 
 /**
