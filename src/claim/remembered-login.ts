@@ -20,7 +20,7 @@ interface LoginMetadata {
 }
 
 /** Null for an email that is absent or blank, so purchases with none never share an entry. */
-async function emailHash(email: string | null): Promise<string | null> {
+export async function emailHash(email: string | null): Promise<string | null> {
   const address = email?.trim().toLowerCase()
   return address ? sha256Hex(address) : null
 }

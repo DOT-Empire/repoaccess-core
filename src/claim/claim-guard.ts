@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Gary Stupak
-// Modified by DOT-Empire on 2026-12-26: an order of several products is kept, and ends, line by line.
+// Modified by DOT-Empire on 2026-12-26: an order of several products is kept, and ends, line by line, and
+// a claim is submitted for a remembered login at most once.
 
 import { DurableObject } from 'cloudflare:workers'
 import { revokeGate } from '../config/config'
@@ -17,7 +18,8 @@ import type { GrantOrigin, RevokePolicy } from '../types'
  * atomic compare-and-swap, so we serialize through a Durable Object keyed by the transaction
  * (`{adapter}:{transaction_id}`): a DO is single-threaded, so every method here is atomic.
  *
- * State machine. `idle → processing` on `acquire()` (the claim route), and back to `idle` on
+ * State machine. `idle → processing` on `acquire()` (the claim route) or `acquireOnce()` (a waiting order
+ * given to the login that claimed another order of the same email), and back to `idle` on
  * `release()` (a buyer-correctable failure or a transient exhaustion, so a sequential corrected
  * resubmit can acquire). `commitGrant()` is the ONLY way to reach `granted`, from `idle` or
  * `processing`, and a grant in either mode calls it once its work is done. `finalize()` reaches
@@ -106,6 +108,14 @@ export type AcquireResult =
   | { ok: true }
   | { ok: false; code: 'in_progress' | 'already_claimed' | 'revoked' }
 
+/** `resumed`: the claim was already held for this same login, by a submission that may have been cut short. */
+export type AcquireOnceResult =
+  | { ok: true; resumed: boolean }
+  | {
+      ok: false
+      code: 'in_progress' | 'already_claimed' | 'revoked' | 'already_tried'
+    }
+
 export type GuardStatus =
   'idle' | 'processing' | 'granted' | 'closed' | 'revoked'
 
@@ -188,6 +198,7 @@ const TRANSACTION_KEYS = [
   'sequence',
   'grant',
   'last_write_at',
+  'tried',
 ]
 
 export class ClaimGuard extends DurableObject {
@@ -226,15 +237,40 @@ export class ClaimGuard extends DurableObject {
       await this.ctx.storage.put('departure', { generation, pending: false })
   }
 
-  async acquire(): Promise<AcquireResult> {
+  /** `login` is who this submission is for, kept so that `acquireOnce` never submits it a second time. */
+  async acquire(login?: string): Promise<AcquireResult> {
     await this.asTransaction()
     const status = (await this.ctx.storage.get<GuardStatus>('status')) ?? 'idle'
     if (status === 'revoked') return { ok: false, code: 'revoked' }
     if (status === 'granted' || status === 'closed')
       return { ok: false, code: 'already_claimed' }
     if (status === 'processing') return { ok: false, code: 'in_progress' }
-    await this.ctx.storage.put('status', 'processing')
+    await this.ctx.storage.put({
+      status: 'processing',
+      ...(login === undefined
+        ? {}
+        : { tried: [...(await this.triedWithout(login)), login.toLowerCase()] }),
+    })
     return { ok: true }
+  }
+
+  /**
+   * `acquire` for a submission the buyer did not type. A grant's Workflow id is made from the order and
+   * the login, so the platform drops a login's second submission once its first has run, and a claim taken
+   * for one would stay locked. A login already submitted is therefore refused as `already_tried`, unless
+   * the claim is still held for it: whoever took it may have died before the grant was enqueued, and
+   * enqueueing the same id again is harmless.
+   */
+  async acquireOnce(login: string): Promise<AcquireOnceResult> {
+    await this.asTransaction()
+    const tried = await this.triedLogins()
+    const status = await this.currentStatus()
+    if (status === 'processing' && tried.at(-1) === login.toLowerCase())
+      return { ok: true, resumed: true }
+    if (status === 'idle' && tried.includes(login.toLowerCase()))
+      return { ok: false, code: 'already_tried' }
+    const acquired = await this.acquire(login)
+    return acquired.ok ? { ok: true, resumed: false } : acquired
   }
 
   /** Current state; `idle` when nothing has ever been stored. */
@@ -243,11 +279,19 @@ export class ClaimGuard extends DurableObject {
     return this.currentStatus()
   }
 
-  /** Allow a sequential retry: only steps back from `processing` (never resurrects a settled state). */
-  async release(): Promise<void> {
+  /**
+   * Allow a sequential retry: only steps back from `processing` (never resurrects a settled state).
+   * `neverEnqueued` is the login of a submission whose grant was not enqueued, so it was never tried.
+   */
+  async release(neverEnqueued?: string): Promise<void> {
     await this.asTransaction()
     if ((await this.currentStatus()) === 'processing') {
-      await this.ctx.storage.put('status', 'idle')
+      await this.ctx.storage.put({
+        status: 'idle',
+        ...(neverEnqueued === undefined
+          ? {}
+          : { tried: await this.triedWithout(neverEnqueued) }),
+      })
       await this.armUncommittedExpiry()
     }
   }
@@ -683,17 +727,32 @@ export class ClaimGuard extends DurableObject {
     return (await this.ctx.storage.get<number>('sequence')) ?? 0
   }
 
+  /** The logins this claim was submitted for, in lower case, the latest last. */
+  private async triedLogins(): Promise<string[]> {
+    return (await this.ctx.storage.get<string[]>('tried')) ?? []
+  }
+
+  private async triedWithout(login: string): Promise<string[]> {
+    return (await this.triedLogins()).filter(
+      (tried) => tried !== login.toLowerCase(),
+    )
+  }
+
   private async recordedRefunds(): Promise<RefundFacts[]> {
     return (await this.ctx.storage.get<RefundFacts[]>('refunds')) ?? []
   }
 
-  /** Move into a settled state and mint its sequence, in one storage write. */
+  /**
+   * Move into a settled state and mint its sequence, in one storage write. A settled claim is never
+   * submitted again, so the logins it was tried for go.
+   */
   private async transition(
     status: 'granted' | 'revoked',
     extra: Record<string, unknown> = {},
   ): Promise<number> {
     const sequence = (await this.currentSequence()) + 1
     await this.ctx.storage.put({ ...extra, status, sequence })
+    await this.ctx.storage.delete('tried')
     return sequence
   }
 

@@ -1,5 +1,5 @@
 <!-- Modified by DOT-Empire on 2026-12-21: the Stripe event list names payment_intent.succeeded. -->
-<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, who leaves the organization, and one claim for later purchases. -->
+<!-- Modified by DOT-Empire on 2026-12-26: orders of several products, who leaves the organization, and one claim for later purchases and waiting orders. -->
 
 # Deliver GitHub repo access on payment - setup guide
 
@@ -39,17 +39,18 @@ Two of Cloudflare's free-plan limits are the ones that bind here: **1,000 KV wri
 | What happens                                                  | Workflow steps | KV writes | KV deletes |
 | ------------------------------------------------------------- | -------------- | --------- | ---------- |
 | Sale in `username` mode (the handle arrived with the payment) | 8              | 2         | 0          |
-| Sale in `claim` mode (the buyer enters their handle)          | 15             | 7         | 2          |
-| Later sale to a buyer who claimed before                      | 9              | 2         | 0          |
+| Sale in `claim` mode (the buyer enters their handle)          | 16             | 8         | 3          |
+| Later sale to a buyer who claimed before                      | 10             | 2         | 0          |
 | Refund, chargeback or ended access, access revoked            | 12 to 13       | 1         | 1          |
 | Refund that names one product in an order of several          | 12 to 15       | 1         | 0          |
 
 Those figures are for the Stripe adapter, one team per product, and a buyer who is not already a
 member. One step and one write of each sale is the alias that lets your `success_url` redirect resolve
 to the purchase; an adapter whose redirect already carries the transaction id does not pay it. One of the
-`claim` mode writes is made by the claim page itself when the buyer submits, not by the Workflow, and two
-more are how the worker [remembers the buyer](#one-claim-covers-later-purchases). Each team past the first
-adds two steps to a sale and one to its refund.
+`claim` mode writes is made by the claim page itself when the buyer submits, not by the Workflow, and three
+more are how the worker [remembers the buyer and finds their other orders](#one-claim-covers-later-purchases).
+An order given because its buyer claimed another one costs a `claim` sale and one step more. Each team past
+the first adds two steps to a sale and one to its refund.
 
 A revoke costs 13 steps while the buyer's invitation is still pending and 12 once it is accepted, and one
 more step plus one call per team when it re-issues an invitation for teams another purchase entitles. The
@@ -68,13 +69,13 @@ inviting them again for the products they keep.
 Divide the limits by the table and the free plan carries roughly:
 
 - **about 375 sales a day** in `username` mode,
-- **about 140 a day** in `claim` mode, and about 330 to buyers who claimed before,
-- **about 140 a day** in `username` mode and **105** in `claim` mode even if every single sale is refunded.
+- **about 125 a day** in `claim` mode, and about 300 to buyers who claimed before,
+- **about 140 a day** in `username` mode and **100** in `claim` mode even if every single sale is refunded.
 
 For sales alone, `username` mode runs out of steps first and `claim` mode runs out of writes first.
 With a pending-invitation refund on every sale, a sale and refund together use 21 steps and 3 writes
-in `username` mode, or 28 steps and 9 writes in `claim` mode with one saved email cleared. In both
-cases, the 3,000-step limit comes first.
+in `username` mode, or 29 steps and 10 writes in `claim` mode with one saved email cleared. The
+3,000-step limit still comes first in `username` mode, and the 1,000-write limit in `claim` mode.
 
 If you outgrow that, the Workers Paid plan is **$5 a month** and lifts the same two limits to 1
 million KV writes and 500,000 Workflow steps per month, with anything past that costing under a cent
@@ -666,6 +667,21 @@ When a claim is granted, the worker remembers which GitHub account goes with the
 purchase with that email and no username, of any product, is granted to that account at once, and its claim
 link opens on the page that says access is set up. Upper and lower case in the email make no difference.
 
+**Orders already waiting are covered too.** A buyer can pay twice before they claim, such as for an add-on a
+minute after the main product. When their first claim is granted, the worker submits the claim of every
+other order waiting under the same email for the same account. Each one sends its own `access.granted` and
+`claim.completed`.
+
+- **An order that claim missed** is given when the buyer opens its `/claim/by-txn/` link. The page says
+  access is being set up, and there is nothing to type. It can miss one paid for within about the last minute,
+  because the store can take that long to list it. The `/claim/<token>` address in the `claim.pending` event
+  still opens on the form.
+- **An order refunded or disputed while it waits** is never given. If one product of it was refunded, the
+  others are given.
+- **If a waiting order cannot be given**, the first grant still stands. The order's link opens on the claim
+  form with the reason, or says access could not be set up when no username would help. The worker does not
+  try the same account for it again by itself.
+
 The buyer is asked again when:
 
 - they check out with another email,
@@ -673,17 +689,22 @@ The buyer is asked again when:
   the old name, and then that person is invited,
 - a refund took them out of the organization, which makes the worker forget the account and every email that
   led to it,
-- they buy within about a minute of their first claim, because the store can take that long to show it. A
-  purchase already waiting on a claim of its own keeps waiting too.
+- they buy within about a minute of their first claim, because the store can take that long to show it.
+  Opening that purchase's link again after the minute gives it to the remembered account,
+- the username that came with the payment was malformed or matched no GitHub account, so its link opens on the
+  form that says so.
 
 A username that arrives with the payment always wins, and is not remembered.
 
-**What is stored.** Two entries in your `ENTITLEMENTS` KV namespace for each email, and neither expires:
+**What is stored.** Two entries in your `ENTITLEMENTS` KV namespace for each email, and neither expires. A
+third marks each order while it waits on a claim. It goes when that claim is granted or revoked, and after 30
+days at the latest:
 
-| Key                                        | Value               |
-| ------------------------------------------ | ------------------- |
-| `buyer_login:<hash>`                       | The GitHub username |
-| `buyer_of:<username in lower case>:<hash>` | `1`                 |
+| Key                                          | Value               |
+| -------------------------------------------- | ------------------- |
+| `buyer_login:<hash>`                         | The GitHub username |
+| `buyer_of:<username in lower case>:<hash>`   | `1`                 |
+| `waiting:<hash>:<provider>:<transaction id>` | `1`                 |
 
 `<hash>` is the SHA-256 of the email, trimmed and in lower case. The address itself is never in these
 entries, but anyone who can read your KV and already knows an address can hash it and look it up, so treat
@@ -698,9 +719,10 @@ npx wrangler kv key delete "buyer_of:<username in lower case>:<hash>" --binding 
 ```
 
 > **The email is not checked, so it decides who gets the access.** Whoever pays with an address that claimed
-> before is buying for the account that claimed with it, and their claim link names that account. If a buyer
-> says their purchase went to an account that is not theirs, someone claimed with their address first, often
-> through a typo. Delete the two entries and add the buyer by hand.
+> before is buying for the account that claimed with it, and their claim link names that account. A claim made
+> with an address also takes every order still waiting under it. If a buyer says their purchase went to an
+> account that is not theirs, someone claimed with their address first, often through a typo. Delete the two
+> entries that name the account and add the buyer by hand.
 
 ## Step 6 - Secrets
 

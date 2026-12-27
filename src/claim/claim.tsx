@@ -4,7 +4,8 @@
 // Copyright (C) 2026 Gary Stupak
 // Modified by DOT-Empire on 2026-12-06: the claim link names the claimed handle on `granted`, and a
 // revoked transaction resolves to `ended`.
-// Modified by DOT-Empire on 2026-12-26: a claim carries the lines of an order of several products.
+// Modified by DOT-Empire on 2026-12-26: a claim carries the lines of an order of several products, and the
+// claim link gives a waiting order to the login that already claimed with its email.
 
 import type { Context } from 'hono'
 import type {
@@ -26,6 +27,7 @@ import {
   CLAIM_SUBMITTED_TTL_SEC,
 } from '../kv-keys'
 import { claimGuard } from './claim-guard'
+import { recallLogin } from './remembered-login'
 import type { OrderLine } from '../lines'
 import { safeUrl } from '../security/safe-url'
 import type { ClaimTemplate } from './claim-template'
@@ -313,6 +315,92 @@ export async function completeClaim(
   if (!isValidGithubUsername(username))
     return { status: 'invalid_handle', ...ref }
 
+  // Single-flight: serialize through the per-claim Durable Object so two concurrent submits
+  // (esp. of DISTINCT handles) can't both enqueue → at most one grant per claim. A second concurrent
+  // submit while one is in flight is rejected; the workflow releases the lock on user-not-found so a
+  // later sequential corrected resubmit can acquire.
+  const guard = claimGuard(env, claim.adapter, claim.transaction_id)
+  const acq = await guard.acquire(username)
+  // A REVOKED transaction (refund, dispute or ended access) is not "busy" - the claim is gone for good, so it reports
+  // exactly like a consumed or expired token and renders the existing `invalid` 404 view. The revoke
+  // path also deletes `claim:{token}`, so this branch is normally unreachable; it is what closes the
+  // window where that delete has not propagated yet (KV is eventually consistent) or where the submit
+  // was already in flight when the refund landed. The guard is strongly consistent, so it decides.
+  if (!acq.ok) {
+    if (acq.code === 'revoked') return { status: 'not_found' }
+    return { status: 'busy', code: acq.code, ...ref }
+  }
+
+  await submitHeldClaim(env, claim, username)
+
+  // Do NOT delete the token here - the workflow consumes it on success (or a non-user-not-found
+  // failure) and RETAINS it on user-not-found so the buyer can correct the handle.
+  return { status: 'submitted', ...ref }
+}
+
+/**
+ * Submit a waiting order's claim for a login that has claimed another order of the same email, exactly as
+ * the buyer's own submission would, and at most once for that login (see `ClaimGuard.acquireOnce`).
+ * Resolves to whether the order's grant is under way or already settled. False leaves the claim as it was,
+ * for the buyer to fill in: it is gone, refunded, or was already submitted for this login and failed.
+ */
+export async function submitWaitingClaim(
+  env: CloudflareBindings,
+  token: string,
+  login: string,
+): Promise<boolean> {
+  const claim = await readClaim(env, token)
+  if (!claim) return false
+  const acq = await claimGuard(
+    env,
+    claim.adapter,
+    claim.transaction_id,
+  ).acquireOnce(login)
+  if (!acq.ok)
+    return acq.code === 'in_progress' || acq.code === 'already_claimed'
+  // A resumed claim may belong to a grant that is running, so its lock and marker are left alone.
+  if (acq.resumed) await enqueueCompletion(env, claim, login)
+  else await submitHeldClaim(env, claim, login)
+  return true
+}
+
+/** Enqueue the grant of a claim whose lock the caller has just taken, and mark it as completing. */
+async function submitHeldClaim(
+  env: CloudflareBindings,
+  claim: PendingClaim,
+  username: string,
+): Promise<void> {
+  try {
+    await enqueueCompletion(env, claim, username)
+  } catch (err) {
+    // Enqueue failed → release the lock so the buyer can retry (otherwise the claim is stuck).
+    await claimGuard(env, claim.adapter, claim.transaction_id).release(username)
+    throw err
+  }
+
+  // Mark the claim as completing (see claimSubmittedKey) so /claim/by-txn shows the polling "setting
+  // up" page rather than 302-ing back to the still-present claim form while the grant is in flight -
+  // the bug this fixes: a buyer who submitted a corrected handle bounced back to an empty form. The
+  // workflow clears this on any terminal/fallback outcome; the TTL is the backstop. Best-effort: a put
+  // failure must NOT fail the submit (the grant is already enqueued) - by-txn would then just briefly
+  // bounce to the form until the grant record lands, the pre-fix behaviour.
+  try {
+    await env.ENTITLEMENTS.put(
+      claimSubmittedKey(claim.adapter, claim.transaction_id),
+      '1',
+      { expirationTtl: CLAIM_SUBMITTED_TTL_SEC },
+    )
+  } catch {
+    // Non-fatal: the marker is a UX optimization, not a correctness gate.
+  }
+}
+
+/** Enqueue the grant that completes `claim` for `username`. */
+async function enqueueCompletion(
+  env: CloudflareBindings,
+  claim: PendingClaim,
+  username: string,
+): Promise<void> {
   // Build the grant event. event_type is `payment_success` so the workflow runs a GRANT; the instance
   // id below uses the distinct `claim_completed` event_type so it can't collide with the original
   // claim-mode `payment_success` instance for this transaction.
@@ -347,50 +435,7 @@ export async function completeClaim(
     // travel: paired with `from_claim` it is what tells the Workflow it has no answer to record.
     origin: claim.origin,
   }
-
-  // Single-flight: serialize through the per-claim Durable Object so two concurrent submits
-  // (esp. of DISTINCT handles) can't both enqueue → at most one grant per claim. A second concurrent
-  // submit while one is in flight is rejected; the workflow releases the lock on user-not-found so a
-  // later sequential corrected resubmit can acquire.
-  const guard = claimGuard(env, claim.adapter, claim.transaction_id)
-  const acq = await guard.acquire()
-  // A REVOKED transaction (refund, dispute or ended access) is not "busy" - the claim is gone for good, so it reports
-  // exactly like a consumed or expired token and renders the existing `invalid` 404 view. The revoke
-  // path also deletes `claim:{token}`, so this branch is normally unreachable; it is what closes the
-  // window where that delete has not propagated yet (KV is eventually consistent) or where the submit
-  // was already in flight when the refund landed. The guard is strongly consistent, so it decides.
-  if (!acq.ok) {
-    if (acq.code === 'revoked') return { status: 'not_found' }
-    return { status: 'busy', code: acq.code, ...ref }
-  }
-
-  try {
-    await env.ACCESS_WORKFLOW.createBatch([{ id, params }])
-  } catch (err) {
-    // Enqueue failed → release the lock so the buyer can retry (otherwise the claim is stuck).
-    await guard.release()
-    throw err
-  }
-
-  // Mark the claim as completing (see claimSubmittedKey) so /claim/by-txn shows the polling "setting
-  // up" page rather than 302-ing back to the still-present claim form while the grant is in flight -
-  // the bug this fixes: a buyer who submitted a corrected handle bounced back to an empty form. The
-  // workflow clears this on any terminal/fallback outcome; the TTL is the backstop. Best-effort: a put
-  // failure must NOT fail the submit (the grant is already enqueued) - by-txn would then just briefly
-  // bounce to the form until the grant record lands, the pre-fix behaviour.
-  try {
-    await env.ENTITLEMENTS.put(
-      claimSubmittedKey(claim.adapter, claim.transaction_id),
-      '1',
-      { expirationTtl: CLAIM_SUBMITTED_TTL_SEC },
-    )
-  } catch {
-    // Non-fatal: the marker is a UX optimization, not a correctness gate.
-  }
-
-  // Do NOT delete the token here - the workflow consumes it on success (or a non-user-not-found
-  // failure) and RETAINS it on user-not-found so the buyer can correct the handle.
-  return { status: 'submitted', ...ref }
+  await env.ACCESS_WORKFLOW.createBatch([{ id, params }])
 }
 
 /**
@@ -670,6 +715,38 @@ async function landByTxn(
 }
 
 /**
+ * Give a waiting order to the login its buyer has claimed another order with since. The grant of that
+ * claim does this itself for every order it can see (`giveWaitingOrders` in the workflow); this is for one
+ * it could not see yet, because the store takes up to a minute to list a new claim. Resolves to whether the
+ * order's grant is under way.
+ *
+ * A claim that carries `last_error` is left to its form, which tells the buyer what went wrong with the
+ * username they typed or were given. Anything that fails here leaves the claim to its form too.
+ */
+async function giveToRememberedLogin(
+  env: CloudflareBindings,
+  token: string,
+  txn: string,
+): Promise<boolean> {
+  try {
+    const claim = await readClaim(env, token)
+    if (!claim || claim.last_error) return false
+    const login = await recallLogin(env, claim.buyer_email)
+    return login !== null && (await submitWaitingClaim(env, token, login))
+  } catch (err) {
+    console.log(
+      JSON.stringify({
+        level: 'warn',
+        msg: 'waiting order not started from its link, showing the claim form',
+        transaction_id: txn,
+        error: String(err),
+      }),
+    )
+    return false
+  }
+}
+
+/**
  * Build the resolve-by-transaction handler (claim-link delivery) bound to a claim
  * template.
  *
@@ -681,7 +758,9 @@ async function landByTxn(
  *       b. else `claim_submitted:{adapter}:{txn}` present → the `pending` view (200): a handle was just
  *          submitted and the grant is in flight, so poll rather than bounce back to the claim form.
  *       c. else `claim_txn:{adapter}:{txn}` present → 302 to the single-use `/claim/:token` flow
- *          (grant_mode `claim`, OR a username typo-fallback that produced a claim).
+ *          (grant_mode `claim`, OR a username typo-fallback that produced a claim). When the buyer has
+ *          claimed another order with the same email, the order is given to that login instead, and the
+ *          `pending` view shows (`giveToRememberedLogin`).
  *       d. else `fail:{adapter}:{txn}` present → a neutral `failed` view (200) - the grant failed
  *          terminally (the workflow wrote the marker), so the buyer gets a definite signal.
  *       e. else the transaction's claim guard reads `revoked` → a neutral `ended` view (200): a refund,
@@ -693,8 +772,9 @@ async function landByTxn(
  * returns, so no key may exist yet at the instant of the redirect - the (f) case renders a neutral
  * "preparing" page rather than 404, leaking no distinction between not-yet-written and never-existed and
  * exposing no token; its client poll (POLL_JS) reloads every ~4s (capped ~25x) so a successful grant
- * surfaces without a manual refresh once KV's ~60s key-miss cache expires. Read-only: KV reads, a
- * claim-guard status read and a redirect, no grant, no workflow enqueue, no side effects. The `granted`
+ * surfaces without a manual refresh once KV's ~60s key-miss cache expires. Case (c) is the one place this
+ * page starts a grant, and only for the login the email's own claim named, never for whoever holds the
+ * link; everything else here only reads. The `granted`
  * view carries the grant record's GitHub handle, so the buyer knows which account to sign in as, and
  * nothing else from it: no teams, org or product reach the page. Anyone holding the link sees that
  * handle, which is the link's own buyer's. The `failed` and `ended` branches check existence only and
@@ -726,8 +806,13 @@ export function makeClaimByTxn(
     // claim -> fail -> ended -> pending. Map each state to its landing response.
     const { state, token, username } = await landByTxn(c.env, adapter, txn)
 
-    // (a) A pending claim exists → hand off to the single-use claim flow via a same-origin redirect.
+    // (a) A pending claim exists → hand off to the single-use claim flow via a same-origin redirect,
+    // unless the buyer has claimed with this email before, which leaves them nothing to type.
     if (state === 'claim') {
+      if (token && (await giveToRememberedLogin(c.env, token, txn)))
+        return c.html(
+          template({ brand, view: { kind: 'pending', pollScript: POLL_JS } }),
+        )
       return c.redirect(`/claim/${token}`, 302)
     }
 
