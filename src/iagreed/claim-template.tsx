@@ -4,6 +4,7 @@
 // Added by DOT-Empire on 2026-12-06: the IAGREED Plugin claim pages, passed to createWorker({ claimTemplate }).
 // Modified by DOT-Empire on 2026-12-06: ended and taking-longer copy reflects only what the page knows.
 // Modified by DOT-Empire on 2026-12-09: every support line links the Support page in place of an email address.
+// Modified by DOT-Empire on 2026-12-29: the pages call every purchase an order, because it may hold only Add-Ons.
 
 import { raw } from 'hono/html'
 import type { Child } from 'hono/jsx'
@@ -55,7 +56,7 @@ const SCREEN: Record<
   { title: string; step?: string; genie: Child; meatbag: Child }
 > = {
   form: {
-    title: 'Claim your plugin',
+    title: 'Claim your order',
     step: CLAIM_STEP,
     genie: (
       <>
@@ -257,7 +258,7 @@ const Page = (props: {
         <body>
           <header class="topbar">
             <Logo />
-            <span class="tag">Claim your copy</span>
+            <span class="tag">Claim your order</span>
             {step ? <span class="step">{step}</span> : null}
           </header>
           <main>{props.children}</main>
@@ -326,11 +327,11 @@ const ClaimForm = (props: {
   <Screen screen="form">
     <p class="eyebrow">Your order went through</p>
     <h1>
-      Claim your plugin with your <strong>GitHub username</strong>
+      Claim your order with your <strong>GitHub username</strong>
     </h1>
     <p>
-      The plugin lives in a private home on GitHub. Type the username you'll
-      install it with, and I'll send that account an invite.
+      Everything you bought lives in a private home on GitHub. Type the username
+      you'll install it with, and I'll send that account an invite.
     </p>
     {props.error ? (
       <p class="bad" id="claim-error" role="alert">
@@ -367,7 +368,7 @@ const ClaimForm = (props: {
         , then come back here.
       </p>
       <button id="claim-btn" class="btn" type="submit">
-        Claim my plugin →
+        Claim my order →
       </button>
     </form>
     <script>{raw(props.submitScript)}</script>
@@ -404,7 +405,7 @@ const ClaimConfirm = (props: {
     </p>
     <p class="warn">
       The invite goes to this account and nobody else's. If it's someone else's,
-      they get your plugin and I can't undo it from here.
+      they get your order and I can't undo it from here.
     </p>
     <form id="claim-form" method="post" action={`/claim/${props.token}`}>
       <input type="hidden" name="github_username" value={props.username} />
@@ -589,8 +590,8 @@ const ClaimEnded = (props: { supportUrl: string }) => (
       Your access has <strong>ended</strong>
     </h1>
     <p>
-      This purchase no longer gives you access to the plugin, and this claim
-      link is closed.
+      This purchase no longer gives you access to what you bought, and this
+      claim link is closed.
     </p>
     <p class="hint">
       Think that's a mistake?{' '}
