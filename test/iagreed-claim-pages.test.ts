@@ -2,6 +2,7 @@
 // Added by DOT-Empire on 2026-12-06: the IAGREED Plugin claim pages, through the template and the claim routes.
 // Modified by DOT-Empire on 2026-12-07: guard against unsupported claims about payments and access.
 // Modified by DOT-Empire on 2026-12-09: every support line links the Support page, never a mailto.
+// Modified by DOT-Empire on 2026-12-29: no page calls the order a plugin, because it may hold only Add-Ons.
 
 import {
   env as testEnv,
@@ -123,6 +124,11 @@ const ownOrigin = (address: string) =>
   (address.startsWith('/') && !address.startsWith('//'))
 
 describe('every claim view renders through the IAGREED template', () => {
+  it.each(KINDS)('%s never calls the order a plugin', async (kind) => {
+    const html = await render(VIEWS[kind])
+    expect(html).not.toMatch(/\b(?:your|my|the) (?:plugin|copy)\b/i)
+  })
+
   it.each(KINDS)(
     '%s opens with a doctype and carries its scene, the logo and a link to the Support page',
     async (kind) => {
