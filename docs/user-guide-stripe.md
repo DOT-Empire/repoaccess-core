@@ -333,7 +333,9 @@ that page to sit there for up to about a minute** - the grant runs asynchronousl
 returns, and a KV key-miss is edge-cached for ~60s, so even a fully successful grant can read as pending for that
 long. It is not a hang, and the page self-refreshes to the result. Tell buyers a minute, not "a few seconds":
 a buyer promised seconds opens a support ticket at second fifteen, against a system that is working. The
-resolver is read-only and re-queryable, so a buyer who closes the tab can open the same link again.
+resolver is re-queryable, so a buyer who closes the tab can open the same link again. It starts a grant in one
+case only: when the buyer has already claimed another order with the same email, this one goes to the same
+GitHub account and they see the "setting up your access" page in place of the form.
 
 Wire it on the Payment Link: open the link, then the **After payment** tab, and under **Confirmation
 page** choose **Don't show confirmation page**. Set the redirect URL to
